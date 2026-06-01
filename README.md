@@ -26,34 +26,34 @@ LLM 在生成每行 DolphinDB 代码前都会先检索官方文档，不会凭�
 ### 1. 安装
 
 ```bash
-pi install /path/to/DolphinPI
+npm install -g dolphinpi
 ```
 
-### 2. 设置 TLS（DolphinMind 使用自签证书）
+一条命令完成安装。`pi` 和 `dolphindb` SDK 自动安装。
+
+### 2. 启动
 
 ```bash
-export DOLPHINPI_TLS_INSECURE=1
+dolphinpi
 ```
 
-### 3. 启动配置
+### 3. 配置
 
-```bash
-pi
-/ddb:config
-```
+首次启动后需要配置两项，在 pi 交互界面中运行 `/ddb:config` 完成：
 
-按提示完成两步配置：
+**① DolphinDB 服务器连接** — 输入 DolphinDB 服务器的 Host / Port / User / Password。
 
-- **DolphinDB 服务器** — 主机、端口、用户名、密码
-- **DolphinMind 登录** — 区号（默认 86）、手机号、密码 → 自动获取 JWT Token
+**② DolphinMind 账户登录** — 在配置流程末尾选择登录，使用 [dolphindb.cn/think](https://dolphindb.cn/think) 注册的账户（手机号 + 密码）。登录后自动获取 Token，后续 RAG 检索无需重复操作。
 
-### 4. 诊断验证
+> 💡 也可以用环境变量一次性配完，见 [环境变量](#环境变量)。
+
+### 4. 验证
 
 ```
 /ddb:doctor
 ```
 
-一键检查：配置文件 → JS SDK → DolphinDB WebSocket 连接 → DolphinMind API 状态。
+一键检查：DDB WebSocket 连接 → DolphinMind API 状态。
 
 ### 5. 开始编程
 
@@ -70,36 +70,38 @@ LLM 自动流程:
   ✅ 执行成功 / ❌ 报错 → dolphindb_search(错误信息) → 修复 → 重新执行
 ```
 
-## 命令与工具
+## 其他安装方式
 
-### 命令
+```bash
+# curl 一键安装
+curl -fsSL https://dolphindb.cn/install-dolphinpi.sh | sh
+
+# 开发者本地安装
+git clone ... && cd DolphinPI && npm install -g .
+```
+
+## 命令
 
 | 命令 | 功能 |
 |------|------|
 | `/ddb:config` | 交互式配置 DolphinDB 连接 + DolphinMind 登录 |
-| `/ddb:doctor` | 诊断检查：配置、SDK、DolphinDB 连接、DolphinMind 状态 |
+| `/ddb:doctor` | 诊断：配置、DDB 连接、DolphinMind API 状态 |
 
-#### `/ddb:config` 交互流程
+### `/ddb:config` 交互流程
 
-```
-首次配置:
-  ├─ DolphinDB Host / Port / User / Password
-  ├─ Scope: Project (<cwd>/.dolphinpi/config.json) 或 Global (~/.dolphinpi/config.json)
-  └─ 可选：登录 DolphinMind（区号 + 手机号 + 密码）
+**首次配置**，依次输入：
+1. DolphinDB 连接 — Host / Port / User / Password
+2. 保存位置 — 项目级 (`<cwd>/.dolphinpi/config.json`) 或全局级 (`~/.dolphinpi/config.json`)
+3. DolphinMind 登录 — [dolphindb.cn/think](https://dolphindb.cn/think) 账户（手机号 + 密码）→ 自动获取 JWT Token
 
-已有配置:
-  └─ [Modify DDB | Login Mind | View JSON | Test DDB | Cancel]
-       ├─ View JSON  → 查看当前完整配置
-       ├─ Test DDB   → WebSocket 连接验证 (执行 version())
-       └─ Login Mind → 手机号登录获取 Token
-```
+**已有配置**时显示菜单：Modify DDB | Login Mind | View JSON | Test DDB | Cancel
 
-### LLM 工具
+## LLM 工具
 
 | 工具 | 触发场景 | 功能 |
 |------|---------|------|
-| `dolphindb_search` | 写代码前 / 报错后 / 用户询问 API | 从 DolphinDB 官方知识库检索文档，返回 Markdown 格式片段 |
-| `dolphindb_execute` | 写完脚本需要验证 | 通过 WebSocket 在服务器上执行脚本，返回结果 |
+| `dolphindb_search` | 写代码前 / 报错后 / 询问 API | 从 DolphinDB 官方知识库检索文档，返回 Markdown |
+| `dolphindb_execute` | 写完脚本需要验证 | WebSocket 在服务器上执行脚本，返回结果 |
 
 ## 架构
 
@@ -114,26 +116,14 @@ LLM 自动流程:
 │  │       ↓          │  │             ↓               │ │
 │  │ DolphinMind API  │  │    DolphinDB Server         │ │
 │  │ :8007            │  │    ws://host:port           │ │
-│  │                  │  │                             │ │
-│  │ 服务端 RAG 管道:  │  │    execute("script")        │ │
-│  │ 查询改写          │  │    → 序列化结果             │ │
-│  │ → 混合检索        │  │                             │ │
-│  │ → RRF 融合       │  └─────────────────────────────┘ │
-│  │ → Rerank         │                                   │
-│  │ → 全文加载        │   ┌─────────────────────────────┐ │
-│  └──────────────────┘   │       事件监听               │ │
-│                          │  tool_result → 检测 DDB 错误 │ │
-│                          │  session_start → Footer 状态 │ │
-│                          │  session_shutdown → 清理连接 │ │
-│                          └─────────────────────────────┘ │
+│  └──────────────────┘  └─────────────────────────────┘ │
 └─────────────────────────────────────────────────────────┘
 ```
 
-**关键设计决策：**
-
-- **RAG 逻辑全部在服务端** — DolphinPI 只做 HTTP 调用和格式化，不包含向量检索、BM25、Rerank 等
-- **JavaScript 原生连接** — 使用 `dolphindb` npm 包（WebSocket），无需 Python 子进程
-- **只收集文档，不生成答案** — chat SS 流中忽略 LLM 生成的 `content` 事件，只保留 `source` 文档片段。最终答案由 pi 的 LLM 基于文档生成
+**设计决策：**
+- RAG 逻辑全部在服务端（DolphinMind）— DolphinPI 只做 HTTP 调用和格式化
+- JavaScript 原生连接 — 使用 `dolphindb` npm 包（WebSocket），无 Python 依赖
+- 只收集文档，不生成答案 — SSE 流中忽略 LLM 生成的 content，只保留 source 文档片段，最终答案由 pi 的 LLM 生成
 
 ## 配置
 
@@ -152,7 +142,6 @@ LLM 自动流程:
   "port": 8848,
   "username": "admin",
   "password": "123456",
-  "embeddingApiKey": "...",
   "dolphinmindToken": "eyJ...",
   "dolphinmindBaseUrl": "https://dolphindb.cn:8007"
 }
@@ -160,23 +149,35 @@ LLM 自动流程:
 
 ### 环境变量
 
-| 变量 | 用途 | 说明 |
-|------|------|------|
-| `DOLPHINPI_DDB_HOST` | DolphinDB 主机 | 默认 `127.0.0.1` |
-| `DOLPHINPI_DDB_PORT` | DolphinDB 端口 | 默认 `8848` |
-| `DOLPHINPI_DDB_USER` | DolphinDB 用户名 | 默认 `admin` |
-| `DOLPHINPI_DDB_PASS` | DolphinDB 密码 | 默认 `123456` |
-| `DOLPHINPI_DOLPHINMIND_TOKEN` | DolphinMind JWT | 跳过登录直接使用 |
-| `DOLPHINPI_TLS_INSECURE` | 跳过 TLS 验证 | 设为 `1`（DolphinMind 自签证书必须） |
+设置后首次启动自动写入配置文件，跳过 `/ddb:config` 交互：
 
-环境变量优先级高于配置文件，但低于 `/ddb:config` 交互式输入。
+| 变量 | 用途 |
+|------|------|
+| `DOLPHINPI_DDB_HOST` | DolphinDB 主机 |
+| `DOLPHINPI_DDB_PORT` | DolphinDB 端口 |
+| `DOLPHINPI_DDB_USER` | DolphinDB 用户名 |
+| `DOLPHINPI_DDB_PASS` | DolphinDB 密码 |
+| `DOLPHINPI_DOLPHINMIND_TOKEN` | DolphinMind JWT Token（跳过登录） |
+| `DOLPHINPI_TLS_INSECURE` | 设为 `0` 要求有效证书（默认自动允许自签证书） |
+
+```bash
+export DOLPHINPI_DDB_HOST=10.0.0.1
+export DOLPHINPI_DDB_PORT=8920
+export DOLPHINPI_DDB_USER=admin
+export DOLPHINPI_DDB_PASS=123456
+export DOLPHINPI_DOLPHINMIND_TOKEN=eyJ...
+
+dolphinpi   # 直接启动，无需 /ddb:config
+```
 
 ## 项目结构
 
 ```
 DolphinPI/
-├── package.json                     # pi 包描述 + dolphindb 依赖
-├── README.md
+├── bin/
+│   └── dolphinpi.js                 # CLI 启动器 — TLS + env config + pi 启动
+├── install.sh                       # curl 一键安装脚本
+├── package.json
 ├── extensions/dolphinpi/
 │   ├── index.ts                     # 主扩展 — 注册工具/命令/事件处理
 │   ├── config.ts                    # 配置管理 — 加载/保存/解析 + TLS 处理
@@ -190,17 +191,18 @@ DolphinPI/
 
 | 文件 | 行数 | 职责 |
 |------|------|------|
-| `index.ts` | ~560 | 注册 2 个工具 (`dolphindb_search`, `dolphindb_execute`) + 2 个命令 (`/ddb:config`, `/ddb:doctor`) + 3 个事件处理 (`tool_result`, `session_start`, `session_shutdown`) |
-| `config.ts` | ~210 | DolphinDB 连接配置 + DolphinMind API 配置的加载/保存/解析，TLS 自签证书兼容 |
-| `ddb.ts` | ~70 | DolphinDB WebSocket 连接池，配置变更时自动重连 |
-| `dolphinmind.ts` | ~400 | DolphinMind 登录 API 调用 + SSE 流解析 + 文档片段收集 + 错误分类处理 |
-| `SKILL.md` | ~90 | LLM 行为指令："永远不要编造 API"、"写代码前先检索"、"报错后检索修复" |
+| `index.ts` | ~560 | 注册 2 工具 + 2 命令 + 3 事件处理 |
+| `config.ts` | ~210 | DolphinDB 连接 + DolphinMind API 配置，TLS 兼容 |
+| `ddb.ts` | ~70 | DolphinDB WebSocket 连接池 |
+| `dolphinmind.ts` | ~400 | DolphinMind 登录 + SSE 流解析 + 文档片段收集 |
+| `SKILL.md` | ~90 | LLM 行为指令 |
+| `dolphinpi.js` | ~90 | CLI 启动器 |
 
 ## 依赖
 
 | 包 | 版本 | 用途 |
 |----|------|------|
-| `@earendil-works/pi-coding-agent` | (pi 内置) | 扩展 API |
+| `@earendil-works/pi-coding-agent` | >=0.74 | pi 运行时 + 交互终端 |
 | `typebox` | (pi 内置) | 工具参数 Schema |
 | `dolphindb` | ^3.1.48 | DolphinDB WebSocket 客户端 |
 

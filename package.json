@@ -1,15 +1,26 @@
 {
   "name": "dolphinpi",
-  "version": "1.0.0",
-  "description": "DolphinPI - A pi-coding-agent extension for DolphinDB programming with RAG-powered documentation retrieval via DolphinMind",
+  "version": "1.0.1",
+  "description": "DolphinDB 智能编程助手 — 集成 RAG 文档检索与脚本执行。一条命令安装，无需额外配置。",
   "keywords": [
     "pi-package",
     "dolphindb",
     "dolphinmind",
-    "rag"
+    "rag",
+    "coding-agent",
+    "ai-assistant"
   ],
-  "author": "",
+  "author": "DolphinDB",
   "license": "MIT",
+  "bin": {
+    "dolphinpi": "./bin/dolphinpi.js"
+  },
+  "files": [
+    "bin/",
+    "extensions/",
+    "skills/",
+    "install.sh"
+  ],
   "pi": {
     "extensions": [
       "./extensions/dolphinpi"
@@ -19,6 +30,7 @@
     ]
   },
   "dependencies": {
+    "@earendil-works/pi-coding-agent": ">=0.74",
     "dolphindb": "^3.1.48"
   }
 }

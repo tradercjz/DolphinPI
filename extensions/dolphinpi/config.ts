@@ -15,8 +15,9 @@ import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { join, dirname } from "node:path";
 
-// Handle self-signed cert on DolphinMind server
-if (process.env.DOLPHINPI_TLS_INSECURE || process.env.NODE_TLS_REJECT_UNAUTHORIZED === "0") {
+// Auto-allow self-signed cert on DolphinMind server (default).
+// Set DOLPHINPI_TLS_INSECURE=0 to require valid TLS verification.
+if (process.env.DOLPHINPI_TLS_INSECURE !== "0" && !process.env.NODE_TLS_REJECT_UNAUTHORIZED) {
   process.env.NODE_TLS_REJECT_UNAUTHORIZED = "0";
 }
 
