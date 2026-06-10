@@ -55,9 +55,14 @@ import {
   putSessionModel,
   getProjectModel,
   storeStatus,
+  factExists,
+  listFacts,
+  pruneMemory,
+  clearProjectMemory,
   type AgentEvent,
 } from "./store";
 import { embedOne, isEmbeddingConfigured } from "./embed";
+import { spawn } from "node:child_process";
 
 // ─── Error pattern detection ───────────────────────────────────────────────
 
@@ -300,6 +305,19 @@ export default function dolphinPI(pi: ExtensionAPI) {
       }
 
       const projectId = ctx.cwd || "default";
+
+      // Dedup: skip exact-text duplicates so memory doesn't accumulate noise.
+      try {
+        if (await factExists(cfg, projectId, params.text)) {
+          return {
+            content: [{ type: "text" as const, text: `（已存在相同记忆，跳过）：${params.text.slice(0, 80)}` }],
+            details: { ok: true, deduped: true },
+          };
+        }
+      } catch {
+        /* dedup check failed — proceed to insert */
+      }
+
       let embedding: number[] | undefined;
       if (isEmbeddingConfigured()) {
         try {
@@ -400,6 +418,164 @@ export default function dolphinPI(pi: ExtensionAPI) {
         content: [{ type: "text" as const, text: `从项目长期记忆召回 ${results.length} 条：\n${md}` }],
         details: { count: results.length, mode: queryVec ? "semantic" : "keyword", results },
       };
+    },
+  });
+
+  // ══════════════════════════════════════════════════════════════════════
+  // Tool: ddb_reflect — broad recall + synthesis over project memory
+  // ══════════════════════════════════════════════════════════════════════
+
+  pi.registerTool({
+    name: "ddb_reflect",
+    label: "Reflect (DolphinDB)",
+    description:
+      "对本项目的 DolphinDB 长期记忆做一次较广的检索，用于回答关于'这个项目/用户既有认知'的综合性问题（如：本项目有哪些约定？用户偏好全貌？过去决策脉络？）。返回较多相关记忆，供你综合成连贯回答。",
+    promptSnippet: "广检本项目长期记忆并汇总（综合性问题用）",
+    promptGuidelines: [
+      "当被问到项目整体约定、用户偏好全貌、过去决策脉络等综合性问题时，用 ddb_reflect 拉取较多记忆再综合作答。",
+    ],
+    parameters: Type.Object({
+      question: Type.String({ description: "要综合回答的问题" }),
+      top_k: Type.Optional(
+        Type.Number({ description: "拉取条数，默认 12，范围 1-30", minimum: 1, maximum: 30 }),
+      ),
+    }),
+    async execute(_toolCallId, params, signal, _onUpdate, ctx) {
+      const cfg = loadConfig();
+      if (!cfg) {
+        return {
+          content: [{ type: "text" as const, text: "DolphinDB 未配置。请先运行 /ddb:config。" }],
+          details: { error: "not_configured" },
+        };
+      }
+      const projectId = ctx.cwd || "default";
+      let queryVec: number[] | undefined;
+      if (isEmbeddingConfigured()) {
+        try {
+          queryVec = await embedOne(params.question, signal);
+        } catch {
+          /* keyword fallback */
+        }
+      }
+      const results = await recall(cfg, {
+        projectId,
+        queryVec,
+        queryText: queryVec ? undefined : params.question,
+        topK: params.top_k ?? 12,
+      });
+      if (results.length === 0) {
+        return {
+          content: [{ type: "text" as const, text: "（本项目暂无可供综合的记忆）" }],
+          details: { count: 0 },
+        };
+      }
+      const md = results.map((r, i) => `${i + 1}. [${r.kind}] ${r.text}`).join("\n");
+      return {
+        content: [
+          {
+            type: "text" as const,
+            text: `以下是本项目长期记忆中与「${params.question}」相关的 ${results.length} 条内容，请据此综合作答：\n${md}`,
+          },
+        ],
+        details: { count: results.length, results },
+      };
+    },
+  });
+
+  // ══════════════════════════════════════════════════════════════════════
+  // Tool: ddb_task — dispatch an isolated subtask to a fresh DolphinPI subagent
+  // ══════════════════════════════════════════════════════════════════════
+
+  pi.registerTool({
+    name: "ddb_task",
+    label: "Subagent (DolphinDB)",
+    description:
+      "把一个独立、上下文隔离的子任务派发给一个全新的 DolphinPI 子 agent（在子进程里跑 pi -p）。子 agent 拥有同样的 DolphinDB 工具与记忆，其过程也会记录进 DolphinDB。适合：可独立完成的调研、批量检查、与主线无需共享上下文的脚本编写。返回子 agent 的最终结论。",
+    promptSnippet: "派发隔离子任务给一个全新 DolphinPI 子 agent（子进程 pi -p），返回其结论",
+    promptGuidelines: [
+      "当一个子任务上下文独立、可委托完成时用 ddb_task。任务描述要完整自包含——子 agent 看不到当前对话历史。",
+    ],
+    parameters: Type.Object({
+      task: Type.String({ description: "交给子 agent 的完整、自包含的任务描述" }),
+      tools: Type.Optional(
+        Type.String({
+          description:
+            "可选：限制子 agent 可用工具，逗号分隔（如 'read,grep,dolphindb_search,dolphindb_execute'）",
+        }),
+      ),
+    }),
+    async execute(_toolCallId, params, signal, onUpdate, ctx) {
+      // Recursion guard — a subagent must not endlessly spawn more subagents.
+      const depth = parseInt(process.env.DOLPHINPI_SUBAGENT_DEPTH || "0", 10) || 0;
+      if (depth >= 2) {
+        return {
+          content: [{ type: "text" as const, text: "子 agent 递归层级已达上限 (2)，拒绝再派发。" }],
+          details: { ok: false, error: "max_depth" },
+        };
+      }
+
+      const args = ["-p", params.task];
+      if (params.tools && params.tools.trim()) {
+        args.push("--tools", params.tools.trim());
+      }
+
+      rec(ctx, { eventType: "ddb_task", payload: params.task.slice(0, 300) });
+      onUpdate?.({ content: [{ type: "text" as const, text: "🛰️ 子 agent 运行中…" }] });
+
+      return await new Promise((resolve) => {
+        let stdout = "";
+        let stderr = "";
+        const child = spawn("pi", args, {
+          cwd: ctx.cwd,
+          env: { ...process.env, DOLPHINPI_SUBAGENT_DEPTH: String(depth + 1) },
+          stdio: ["ignore", "pipe", "pipe"],
+        });
+
+        const onAbort = () => {
+          try {
+            child.kill("SIGTERM");
+          } catch {
+            /* ignore */
+          }
+        };
+        signal?.addEventListener("abort", onAbort, { once: true });
+        const timer = setTimeout(() => {
+          try {
+            child.kill("SIGTERM");
+          } catch {
+            /* ignore */
+          }
+        }, 5 * 60 * 1000);
+
+        child.stdout.on("data", (d) => {
+          stdout += d.toString();
+        });
+        child.stderr.on("data", (d) => {
+          stderr += d.toString();
+        });
+        child.on("error", (err) => {
+          clearTimeout(timer);
+          signal?.removeEventListener("abort", onAbort);
+          resolve({
+            content: [
+              {
+                type: "text" as const,
+                text: `子 agent 启动失败: ${err.message}（确认 pi 在 PATH 上）`,
+              },
+            ],
+            details: { ok: false, error: err.message },
+          });
+        });
+        child.on("close", (code) => {
+          clearTimeout(timer);
+          signal?.removeEventListener("abort", onAbort);
+          const out = stdout.trim() || stderr.trim() || "(子 agent 无输出)";
+          resolve({
+            content: [{ type: "text" as const, text: out }],
+            details: { ok: code === 0, code, stderr: stderr.slice(0, 500) },
+          });
+        });
+      });
     },
   });
 
@@ -630,6 +806,90 @@ export default function dolphinPI(pi: ExtensionAPI) {
 
       const status = allOk ? "✅ 全部检查通过" : "⚠️ 存在需要修复的问题";
       await ctx.ui.select(status, lines);
+    },
+  });
+
+  // ══════════════════════════════════════════════════════════════════════
+  // Command: /ddb:mem — inspect & manage project long-term memory
+  // ══════════════════════════════════════════════════════════════════════
+
+  pi.registerCommand("ddb:mem", {
+    description: "查看/管理本项目的 DolphinDB 长期记忆",
+    handler: async (_args, ctx) => {
+      const cfg = loadConfig();
+      if (!cfg) {
+        ctx.ui.notify("DolphinDB 未配置，运行 /ddb:config。", "error");
+        return;
+      }
+      const projectId = ctx.cwd || "default";
+      const errLine = (err: unknown) => (err instanceof Error ? err.message.split("\n")[0] : String(err));
+
+      const action = await ctx.ui.select(`记忆管理 · 项目 ${projectId}`, [
+        "List 查看最近记忆",
+        "Stats 统计",
+        "Prune 清理 N 天前的记忆",
+        "Clear 清空本项目记忆",
+        "Cancel 取消",
+      ]);
+      if (!action || action.startsWith("Cancel")) return;
+
+      if (action.startsWith("List")) {
+        try {
+          const facts = await listFacts(cfg, projectId, 30);
+          const lines =
+            facts.length === 0
+              ? ["（本项目暂无记忆）"]
+              : facts.map((f) => `[${f.ts}] (${f.kind}) ${f.text}`);
+          await ctx.ui.select(`最近 ${facts.length} 条记忆`, lines);
+        } catch (err) {
+          ctx.ui.notify(`查询失败: ${errLine(err)}`, "error");
+        }
+        return;
+      }
+
+      if (action.startsWith("Stats")) {
+        try {
+          const st = await storeStatus(cfg);
+          await ctx.ui.select(
+            "记忆库统计",
+            st ? [`events = ${st.events}`, `facts = ${st.facts}`, `models = ${st.models}`] : ["记忆库尚未创建"],
+          );
+        } catch (err) {
+          ctx.ui.notify(`查询失败: ${errLine(err)}`, "error");
+        }
+        return;
+      }
+
+      if (action.startsWith("Prune")) {
+        const daysStr = await ctx.ui.input("清理多少天前的记忆？", "30");
+        if (daysStr === undefined) return;
+        const days = parseInt(daysStr, 10);
+        if (isNaN(days) || days < 0) {
+          ctx.ui.notify("无效天数", "error");
+          return;
+        }
+        try {
+          const n = await pruneMemory(cfg, projectId, days);
+          ctx.ui.notify(`✅ 已清理 ${n} 条 ${days} 天前的记忆`, "success");
+        } catch (err) {
+          ctx.ui.notify(`清理失败: ${errLine(err)}`, "error");
+        }
+        return;
+      }
+
+      if (action.startsWith("Clear")) {
+        const ok = await ctx.ui.confirm(
+          "清空本项目记忆",
+          `确定清空项目 ${projectId} 的全部记忆与 mental model？不可恢复。`,
+        );
+        if (!ok) return;
+        try {
+          const r = await clearProjectMemory(cfg, projectId);
+          ctx.ui.notify(`✅ 已清空：facts=${r.facts}  models=${r.models}`, "success");
+        } catch (err) {
+          ctx.ui.notify(`清空失败: ${errLine(err)}`, "error");
+        }
+      }
     },
   });
 

@@ -87,8 +87,9 @@ git clone ... && cd DolphinPI && npm install -g .
 
 | 命令 | 功能 |
 |------|------|
-| `/ddb:config` | 交互式配置 DolphinDB 连接 + DolphinMind 登录 |
-| `/ddb:doctor` | 诊断：配置、DDB 连接、DolphinMind API 状态 |
+| `/ddb:config` | 交互式配置 DolphinDB 连接 + DolphinMind 登录 + DashScope Key |
+| `/ddb:doctor` | 诊断：配置、DDB 连接、DolphinMind、embedding、记忆库状态 |
+| `/ddb:mem` | 查看/统计/裁剪/清空本项目的 DolphinDB 长期记忆 |
 
 ### `/ddb:config` 交互流程
 
@@ -105,8 +106,10 @@ git clone ... && cd DolphinPI && npm install -g .
 |------|---------|------|
 | `dolphindb_search` | 写代码前 / 报错后 / 询问 API | 从 DolphinDB 官方知识库检索文档，返回 Markdown |
 | `dolphindb_execute` | 写完脚本需要验证 | WebSocket 在服务器上执行脚本，返回结果 |
-| `ddb_retain` | 用户表达持久偏好 / 项目约定 / 重要决策 | 把一条事实写入 DolphinDB 长期记忆（自动 embedding，按项目隔离） |
-| `ddb_recall` | 开始任务 / 需要回忆偏好或过去决策 | 从 DolphinDB 长期记忆按语义召回相关条目 |
+| `ddb_retain` | 用户表达持久偏好 / 项目约定 / 重要决策 | 把一条事实写入 DolphinDB 长期记忆（自动 embedding + 去重，按项目隔离） |
+| `ddb_recall` | 开始任务 / 需要回忆偏好或过去决策 | 从 DolphinDB 长期记忆按语义召回相关条目（按 weight 加权） |
+| `ddb_reflect` | 综合性问题（项目约定全貌、偏好脉络） | 广检长期记忆并汇总，供综合作答 |
+| `ddb_task` | 上下文隔离、可委托的子任务 | 派发给一个全新 DolphinPI 子 agent（子进程 `pi -p`），其过程同样落库 |
 
 > 除了 LLM 主动调用，DolphinPI 还会在**每次提问前自动召回**本项目相关记忆并注入上下文（隐藏消息，不占屏），无需 LLM 显式 `ddb_recall`。
 
@@ -234,10 +237,10 @@ DolphinPI/
 
 | 文件 | 行数 | 职责 |
 |------|------|------|
-| `index.ts` | ~920 | 注册 4 工具 + 2 命令 + 过程埋点/记忆注入钩子 |
+| `index.ts` | ~1180 | 注册 6 工具 + 3 命令 + 过程埋点/记忆注入钩子 |
 | `config.ts` | ~250 | DolphinDB 连接 + DolphinMind + embedding 配置，TLS 兼容 |
 | `ddb.ts` | ~70 | DolphinDB WebSocket 连接池 |
-| `store.ts` | ~400 | DolphinDB agent-store：事件流 / 记忆 retain+recall / mental model |
+| `store.ts` | ~480 | DolphinDB agent-store：事件流 / 记忆 retain+recall+管理 / mental model |
 | `embed.ts` | ~105 | DashScope embedding 客户端 |
 | `dolphinmind.ts` | ~400 | DolphinMind 登录 + SSE 流解析 + 文档片段收集 |
 | `SKILL.md` | ~90 | LLM 行为指令 |

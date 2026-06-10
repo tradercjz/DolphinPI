@@ -284,10 +284,10 @@ export async function recall(
 q = ${dblVec(opts.queryVec)}
 qn = sqrt(dot(q, q))
 res = select id, text, kind,
-        rowDot(embedding, q) \\ (sqrt(rowDot(embedding, embedding)) * qn) as score
+        (rowDot(embedding, q) \\ (sqrt(rowDot(embedding, embedding)) * qn)) * weight as score
       from ${factsPath()}
       where project_id = ${str(opts.projectId)}, dim = ${n}
-      order by score desc limit ${k}
+      order by score desc, ts desc limit ${k}
 ids = exec id from res; txts = exec text from res; kinds = exec kind from res; scores = exec score from res
 (ids, txts, kinds, scores)
 `;
@@ -396,4 +396,84 @@ sm = exec summary from res; ss = exec session_id from res
   const sess = toArr(cols[1]).map(String);
   if (summary.length === 0) return null;
   return { summary: summary[0], sessionId: sess[0] ?? "" };
+}
+
+// ─── Memory management: dedup / list / prune / clear ───────────────────────
+
+/** Whether an exact-text fact already exists for this project (dedup check). */
+export async function factExists(cfg: DolphinPiConfig, projectId: string, text: string): Promise<boolean> {
+  await ensureSchema(cfg);
+  const script = `exec count(*) from ${factsPath()} where project_id = ${str(projectId)}, text = ${str(text)}`;
+  const r = toArr((await executeScript(cfg, script)) as unknown).map((x) => Number(x));
+  return (r[0] ?? 0) > 0;
+}
+
+export interface MemoryListItem {
+  id: string;
+  kind: string;
+  text: string;
+  weight: number;
+  ts: string;
+}
+
+/** List the most recent facts for a project (for /ddb:mem inspection). */
+export async function listFacts(
+  cfg: DolphinPiConfig,
+  projectId: string,
+  limit = 20,
+): Promise<MemoryListItem[]> {
+  await ensureSchema(cfg);
+  const k = Math.max(1, Math.min(limit, 200));
+  const script = `
+res = select id, kind, text, weight, temporalFormat(ts, "yyyy.MM.dd HH:mm") as tss
+      from ${factsPath()} where project_id = ${str(projectId)} order by ts desc limit ${k}
+ids = exec id from res; kinds = exec kind from res; txts = exec text from res; ws = exec weight from res; tss = exec tss from res
+(ids, kinds, txts, ws, tss)
+`;
+  const cols = toArr((await executeScript(cfg, script)) as unknown);
+  const ids = toArr(cols[0]).map(String);
+  const kinds = toArr(cols[1]).map(String);
+  const txts = toArr(cols[2]).map(String);
+  const ws = toArr(cols[3]).map((x) => Number(x));
+  const tss = toArr(cols[4]).map(String);
+  const out: MemoryListItem[] = [];
+  for (let i = 0; i < ids.length; i++) {
+    out.push({ id: ids[i], kind: kinds[i] ?? "fact", text: txts[i] ?? "", weight: ws[i] ?? 1, ts: tss[i] ?? "" });
+  }
+  return out;
+}
+
+/** Delete facts older than N days for a project. Returns the number removed. */
+export async function pruneMemory(
+  cfg: DolphinPiConfig,
+  projectId: string,
+  olderThanDays: number,
+): Promise<number> {
+  await ensureSchema(cfg);
+  const cutoff = Date.now() - Math.max(0, olderThanDays) * 86400000;
+  const script = `
+before = exec count(*) from ${factsPath()} where project_id = ${str(projectId)}
+delete from ${factsPath()} where project_id = ${str(projectId)}, ts < timestamp(${cutoff})
+after = exec count(*) from ${factsPath()} where project_id = ${str(projectId)}
+before[0] - after[0]
+`;
+  const r = toArr((await executeScript(cfg, script)) as unknown).map((x) => Number(x));
+  return r[0] ?? 0;
+}
+
+/** Delete all facts + mental models for a project. Returns counts removed. */
+export async function clearProjectMemory(
+  cfg: DolphinPiConfig,
+  projectId: string,
+): Promise<{ facts: number; models: number }> {
+  await ensureSchema(cfg);
+  const script = `
+f = exec count(*) from ${factsPath()} where project_id = ${str(projectId)}
+m = exec count(*) from ${modelsPath()} where project_id = ${str(projectId)}
+delete from ${factsPath()} where project_id = ${str(projectId)}
+delete from ${modelsPath()} where project_id = ${str(projectId)}
+(f[0], m[0])
+`;
+  const cols = toArr((await executeScript(cfg, script)) as unknown).map((x) => Number(x));
+  return { facts: cols[0] ?? 0, models: cols[1] ?? 0 };
 }
