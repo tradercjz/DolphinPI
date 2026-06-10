@@ -28,8 +28,45 @@ export interface DolphinPiConfig {
   port: number;
   username?: string;
   password?: string;
-  /** 阿里云 DashScope API Key，用于向量 embedding */
+  /** 阿里云 DashScope API Key，用于向量 embedding（语义记忆） */
   embeddingApiKey?: string;
+  /** Embedding 模型，默认 text-embedding-v3 */
+  embeddingModel?: string;
+  /** Embedding 维度，默认 1024 */
+  embeddingDims?: number;
+  /** DashScope OpenAI 兼容端点 base URL */
+  embeddingBaseUrl?: string;
+}
+
+// ─── Embedding (DashScope) config ────────────────────────────────────────
+
+export const EMBEDDING_DEFAULT_MODEL = "text-embedding-v3";
+export const EMBEDDING_DEFAULT_DIMS = 1024;
+export const EMBEDDING_DEFAULT_BASE = "https://dashscope.aliyuncs.com/compatible-mode/v1";
+
+export interface ResolvedEmbeddingConfig {
+  apiKey: string;
+  model: string;
+  dims: number;
+  baseUrl: string;
+}
+
+/**
+ * Resolve embedding config for semantic memory.
+ * Priority: env vars > config file > defaults. Empty apiKey ⇒ keyword-only fallback.
+ */
+export function resolveEmbeddingConfig(cwd?: string): ResolvedEmbeddingConfig {
+  const file = loadConfig(cwd);
+  const apiKey =
+    process.env.DASHSCOPE_API_KEY || process.env.DOLPHINPI_DASHSCOPE_KEY || file?.embeddingApiKey || "";
+  const model = process.env.DOLPHINPI_EMBED_MODEL || file?.embeddingModel || EMBEDDING_DEFAULT_MODEL;
+  const dims = Number(process.env.DOLPHINPI_EMBED_DIMS || file?.embeddingDims || EMBEDDING_DEFAULT_DIMS);
+  const baseUrl = (
+    process.env.DOLPHINPI_DASHSCOPE_BASE ||
+    file?.embeddingBaseUrl ||
+    EMBEDDING_DEFAULT_BASE
+  ).replace(/\/$/, "");
+  return { apiKey, model, dims, baseUrl };
 }
 
 export const DEFAULT_DDB_CONFIG: DolphinPiConfig = {

@@ -35,11 +35,13 @@ if (!existsSync(CONFIG_FILE)) {
   const username = process.env.DOLPHINPI_DDB_USER || "";
   const password = process.env.DOLPHINPI_DDB_PASS || "";
   const token = process.env.DOLPHINPI_DOLPHINMIND_TOKEN || "";
+  const dashscope = process.env.DASHSCOPE_API_KEY || process.env.DOLPHINPI_DASHSCOPE_KEY || "";
 
   const hasDDB = !!host;
   const hasMind = !!token;
+  const hasEmbed = !!dashscope;
 
-  if (hasDDB || hasMind) {
+  if (hasDDB || hasMind || hasEmbed) {
     const cfg = {};
     if (hasDDB) {
       cfg.host = host;
@@ -51,6 +53,9 @@ if (!existsSync(CONFIG_FILE)) {
       cfg.dolphinmindToken = token;
       cfg.dolphinmindBaseUrl =
         process.env.DOLPHINPI_DOLPHINMIND_BASE || "https://dolphindb.cn:8007";
+    }
+    if (hasEmbed) {
+      cfg.embeddingApiKey = dashscope;
     }
 
     mkdirSync(CONFIG_DIR, { recursive: true, mode: 0o755 });

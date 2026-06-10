@@ -9,11 +9,12 @@ description: DolphinDB 编程助手 — 集成 DolphinMind RAG 知识库检索�
 
 ## 核心能力
 
-1. **配置管理** (`/ddb:config`) — 交互式配置 DolphinDB 服务器连接 + DolphinMind 登录
-2. **连接诊断** (`/ddb:doctor`) — 检查配置文件、SDK、DolphinDB 连接、DolphinMind 状态
+1. **配置管理** (`/ddb:config`) — 交互式配置 DolphinDB 服务器连接 + DolphinMind 登录 + DashScope Key
+2. **连接诊断** (`/ddb:doctor`) — 检查配置、连接、DolphinMind、embedding、DolphinDB 记忆库状态
 3. **文档检索** (`dolphindb_search`) — 从 DolphinDB 官方知识库检索文档
 4. **脚本执行** (`dolphindb_execute`) — 通过 WebSocket 在服务器上执行脚本
-5. **错误修复** — 脚本报错后自动提示检索
+5. **长期记忆** (`ddb_retain` / `ddb_recall`) — 把偏好/约定/决策写进 DolphinDB，按语义召回
+6. **错误修复** — 脚本报错后自动提示检索
 
 ## 配置说明
 
@@ -77,6 +78,28 @@ export DOLPHINPI_DOLPHINMIND_TOKEN=<jwt>
 3. 基于检索到的文档编写代码
 4. **调用 dolphindb_execute 执行验证**
 5. 如有报错，检索错误信息 → 修复 → 重新执行
+
+## 长期记忆（DolphinDB）
+
+DolphinPI 把长期记忆存进用户自己的 DolphinDB，按项目隔离，跨会话保留。
+
+### 何时 `ddb_retain`（记住）
+
+- 用户表达**持久偏好**（"以后时序表都用 TSDB"）
+- 项目**约定/规范**（命名、分区策略、目录结构）
+- 重要**决策**及其理由
+- 你解决了一个**值得复用**的问题（一段有用的模式/片段）
+
+一条只记一个事实，精炼、自包含、未来可复用。**不要**记仅与当前对话相关的临时内容。
+
+### 何时 `ddb_recall`（回忆）
+
+- 开始一个任务前，回忆本项目的偏好、约定、过去决策，避免重复提问或违背既定约定。
+- 注意：DolphinPI 已在**每次提问前自动召回**相关记忆并注入上下文（你会看到 `📌 从本项目的 DolphinDB 长期记忆召回…`）。只有当你需要**更具体**的检索时才显式调用 `ddb_recall`。
+
+### mental model
+
+会话被压缩时，摘要会自动存为 mental model；下次在同一项目开新会话，第一轮会自动注入"上次的工作记忆"（`🧠 上次在本项目…`）。无需你手动处理。
 
 ## 注意事项
 

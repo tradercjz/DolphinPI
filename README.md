@@ -12,14 +12,17 @@
 
 ## 概述
 
-DolphinPI 是一个 pi-coding-agent 扩展包，专为 **DolphinDB** 开发者设计。它集成了两大能力：
+DolphinPI 是一个 pi-coding-agent 扩展包，专为 **DolphinDB** 开发者设计。它把 DolphinDB 同时当作**运行时**和 agent 自己的**记忆/可观测后端**：
 
 | 能力 | 实现 | 说明 |
 |------|------|------|
 | **RAG 文档检索** | DolphinMind 知识库 | 编写脚本前自动查询官方 API 文档、函数签名和用法示例 |
 | **脚本执行验证** | dolphindb WebSocket | 写完脚本直接在服务器上运行验证，即时反馈结果 |
+| **长期记忆**（NEW） | DolphinDB 向量召回 | 用户偏好/项目约定/决策写进 DolphinDB，下次按语义自动召回 |
+| **过程可观测**（NEW） | DolphinDB 时序表 | agent 每个 turn/工具/token/报错落库，可直接 SQL 分析 |
+| **跨会话记忆**（NEW） | DolphinDB mental model | 会话压缩摘要存库，下次同项目自动续接"上次聊到哪儿" |
 
-LLM 在生成每行 DolphinDB 代码前都会先检索官方文档，不会凭记忆编造不存在的 API。
+LLM 生成每行 DolphinDB 代码前先检索官方文档，不凭记忆编造 API；而 agent 自己的过程与记忆，则全部沉淀进**你自己的 DolphinDB** —— 既是 dogfooding，也让记忆与数据同源。
 
 ## 快速开始
 
@@ -102,6 +105,10 @@ git clone ... && cd DolphinPI && npm install -g .
 |------|---------|------|
 | `dolphindb_search` | 写代码前 / 报错后 / 询问 API | 从 DolphinDB 官方知识库检索文档，返回 Markdown |
 | `dolphindb_execute` | 写完脚本需要验证 | WebSocket 在服务器上执行脚本，返回结果 |
+| `ddb_retain` | 用户表达持久偏好 / 项目约定 / 重要决策 | 把一条事实写入 DolphinDB 长期记忆（自动 embedding，按项目隔离） |
+| `ddb_recall` | 开始任务 / 需要回忆偏好或过去决策 | 从 DolphinDB 长期记忆按语义召回相关条目 |
+
+> 除了 LLM 主动调用，DolphinPI 还会在**每次提问前自动召回**本项目相关记忆并注入上下文（隐藏消息，不占屏），无需 LLM 显式 `ddb_recall`。
 
 ## 架构
 
@@ -124,6 +131,37 @@ git clone ... && cd DolphinPI && npm install -g .
 - RAG 逻辑全部在服务端（DolphinMind）— DolphinPI 只做 HTTP 调用和格式化
 - JavaScript 原生连接 — 使用 `dolphindb` npm 包（WebSocket），无 Python 依赖
 - 只收集文档，不生成答案 — SSE 流中忽略 LLM 生成的 content，只保留 source 文档片段，最终答案由 pi 的 LLM 生成
+
+## DolphinDB 记忆与过程
+
+DolphinPI 把 agent 的过程与记忆全部写进**你配置的那台 DolphinDB**。首次运行时自动建库建表（幂等），按项目（`cwd`）隔离。
+
+| 库 / 表 | 引擎 | 内容 | 何时写 |
+|---------|------|------|--------|
+| `dfs://dolphinpi` / `events` | TSDB，按天分区 | 过程流水：每个 turn / 工具调用 / 报错 / token / 延迟 | 各 agent 钩子（缓冲非阻塞写） |
+| `dfs://dolphinpi_mem` / `facts` | TSDB，按 project 分区 | 长期记忆：`text` + `DOUBLE[]` embedding | `ddb_retain` / 自动抽取 |
+| `dfs://dolphinpi_mem` / `session_models` | TSDB，按 project 分区 | 会话压缩出的 mental model | `session_compact` 时 |
+
+**语义召回**完全在 DolphinDB 服务端用内置 `rowDot` 算余弦相似度，无需向量插件：
+
+```sql
+// recall 的核心（查询向量 q 由 DashScope embedding 得到）
+select id, text, kind,
+       rowDot(embedding, q) \ (sqrt(rowDot(embedding, embedding)) * sqrt(dot(q, q))) as score
+from loadTable("dfs://dolphinpi_mem", "facts")
+where project_id = <当前项目>, dim = <维度>
+order by score desc limit <k>
+```
+
+agent 的自我可观测也只是一句 SQL：
+
+```sql
+select count(*) as calls, sum(is_error) as errors, sum(output_tokens) as out_tok
+from loadTable("dfs://dolphinpi", "events")
+where date(ts) = today() group by tool_name
+```
+
+> **embedding**：语义记忆需要 DashScope Key（`DASHSCOPE_API_KEY` 或 `/ddb:config` 录入），默认 `text-embedding-v3` / 1024 维。未配置时记忆自动降级为 DolphinDB 全文（关键词）召回，功能不中断。
 
 ## 配置
 
@@ -158,6 +196,9 @@ git clone ... && cd DolphinPI && npm install -g .
 | `DOLPHINPI_DDB_USER` | DolphinDB 用户名 |
 | `DOLPHINPI_DDB_PASS` | DolphinDB 密码 |
 | `DOLPHINPI_DOLPHINMIND_TOKEN` | DolphinMind JWT Token（跳过登录） |
+| `DASHSCOPE_API_KEY` | 阿里云 DashScope Key，用于语义记忆 embedding（首次启动写入配置） |
+| `DOLPHINPI_EMBED_MODEL` | embedding 模型，默认 `text-embedding-v3` |
+| `DOLPHINPI_EMBED_DIMS` | embedding 维度，默认 `1024` |
 | `DOLPHINPI_TLS_INSECURE` | 设为 `0` 要求有效证书（默认自动允许自签证书） |
 
 ```bash
@@ -179,24 +220,28 @@ DolphinPI/
 ├── install.sh                       # curl 一键安装脚本
 ├── package.json
 ├── extensions/dolphinpi/
-│   ├── index.ts                     # 主扩展 — 注册工具/命令/事件处理
-│   ├── config.ts                    # 配置管理 — 加载/保存/解析 + TLS 处理
+│   ├── index.ts                     # 主扩展 — 注册工具/命令/钩子（过程埋点+记忆注入）
+│   ├── config.ts                    # 配置管理 — DDB / DolphinMind / embedding 解析 + TLS
 │   ├── ddb.ts                       # DolphinDB 连接池 — WebSocket 单例
+│   ├── store.ts                     # DolphinDB agent-store — 事件流 / 记忆 retain+recall / mental model
+│   ├── embed.ts                     # DashScope embedding 客户端（语义记忆）
 │   └── dolphinmind.ts               # DolphinMind HTTP 客户端 — 登录 + 检索
 └── skills/dolphinpi/
-    └── SKILL.md                     # LLM 行为引导 — 何时检索、如何执行
+    └── SKILL.md                     # LLM 行为引导 — 何时检索 / 记忆 / 执行
 ```
 
 ### 各模块职责
 
 | 文件 | 行数 | 职责 |
 |------|------|------|
-| `index.ts` | ~560 | 注册 2 工具 + 2 命令 + 3 事件处理 |
-| `config.ts` | ~210 | DolphinDB 连接 + DolphinMind API 配置，TLS 兼容 |
+| `index.ts` | ~920 | 注册 4 工具 + 2 命令 + 过程埋点/记忆注入钩子 |
+| `config.ts` | ~250 | DolphinDB 连接 + DolphinMind + embedding 配置，TLS 兼容 |
 | `ddb.ts` | ~70 | DolphinDB WebSocket 连接池 |
+| `store.ts` | ~400 | DolphinDB agent-store：事件流 / 记忆 retain+recall / mental model |
+| `embed.ts` | ~105 | DashScope embedding 客户端 |
 | `dolphinmind.ts` | ~400 | DolphinMind 登录 + SSE 流解析 + 文档片段收集 |
 | `SKILL.md` | ~90 | LLM 行为指令 |
-| `dolphinpi.js` | ~90 | CLI 启动器 |
+| `dolphinpi.js` | ~95 | CLI 启动器 |
 
 ## 依赖
 

@@ -34,6 +34,7 @@ import {
   resolveDolphinMindConfig,
   saveDolphinMindToScope,
   isDolphinMindConfigured,
+  resolveEmbeddingConfig,
   DOLPHINMIND_DEFAULT_BASE,
   DEFAULT_DDB_CONFIG,
   type DolphinPiConfig,
@@ -45,6 +46,18 @@ import {
   formatResultsAsMarkdown,
   DolphinMindError,
 } from "./dolphinmind";
+import {
+  ensureSchema,
+  recordEvent,
+  flushEvents,
+  retain,
+  recall,
+  putSessionModel,
+  getProjectModel,
+  storeStatus,
+  type AgentEvent,
+} from "./store";
+import { embedOne, isEmbeddingConfigured } from "./embed";
 
 // ─── Error pattern detection ───────────────────────────────────────────────
 
@@ -90,6 +103,42 @@ function describeConfig(cfg: DolphinPiConfig): string {
 // ─── Extension factory ─────────────────────────────────────────────────────
 
 export default function dolphinPI(pi: ExtensionAPI) {
+  // ══════════════════════════════════════════════════════════════════════
+  // Process instrumentation — the agent's own activity, streamed to DolphinDB
+  // ══════════════════════════════════════════════════════════════════════
+
+  // Stable id for this process/session (pi's session_start carries no id).
+  const sessionId = `s-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}`;
+  // Cached DolphinDB connection config; refreshed on session_start.
+  let activeCfg: DolphinPiConfig | null = loadConfig();
+  let lastTurnStart = 0;
+  // Whether the prior-session mental model has been injected this session.
+  let modelInjected = false;
+
+  /** Fire-and-forget: buffer one process event. Never blocks the agent loop. */
+  function rec(ctx: ExtensionContext, ev: Partial<AgentEvent> & { eventType: string }): void {
+    if (!activeCfg) return;
+    recordEvent(activeCfg, {
+      ts: Date.now(),
+      sessionId,
+      projectId: ctx.cwd || "default",
+      ...ev,
+    } as AgentEvent);
+  }
+
+  function modelName(ctx: ExtensionContext): string {
+    const m = ctx.model as { id?: string; name?: string } | undefined;
+    return m?.id ?? m?.name ?? "";
+  }
+
+  function safeJson(x: unknown): string {
+    try {
+      return typeof x === "string" ? x : JSON.stringify(x);
+    } catch {
+      return String(x);
+    }
+  }
+
   // ══════════════════════════════════════════════════════════════════════
   // Tool: dolphindb_search
   // ══════════════════════════════════════════════════════════════════════
@@ -219,6 +268,142 @@ export default function dolphinPI(pi: ExtensionAPI) {
   });
 
   // ══════════════════════════════════════════════════════════════════════
+  // Tool: ddb_retain — write a durable fact into DolphinDB long-term memory
+  // ══════════════════════════════════════════════════════════════════════
+
+  pi.registerTool({
+    name: "ddb_retain",
+    label: "Remember (DolphinDB)",
+    description:
+      "把一条值得长期记住的事实/决策/偏好/代码片段写入 DolphinDB 长期记忆（按当前项目隔离，跨会话保留）。用于记住用户偏好、项目约定、踩过的坑、有用的代码模式等——未来会话会自动召回。",
+    promptSnippet: "把重要事实/决策/用户偏好写入 DolphinDB 长期记忆（项目级，跨会话）",
+    promptGuidelines: [
+      "当用户表达持久偏好、项目约定、重要决策，或你解决了一个值得复用的问题时，用 ddb_retain 记住它。",
+      "记忆要精炼、自包含、未来可复用——一条只记一个事实，不要记仅与当前对话相关的临时内容。",
+    ],
+    parameters: Type.Object({
+      text: Type.String({
+        description: "要长期记住的内容，精炼自包含的一句话或一小段（例如：'本项目所有时序表统一用 TSDB 引擎，分区按天'）",
+      }),
+      kind: Type.Optional(
+        Type.String({ description: "类型：fact | preference | decision | snippet，默认 fact" }),
+      ),
+      tags: Type.Optional(Type.String({ description: "可选标签，逗号分隔" })),
+    }),
+    async execute(_toolCallId, params, signal, _onUpdate, ctx) {
+      const cfg = loadConfig();
+      if (!cfg) {
+        return {
+          content: [{ type: "text" as const, text: "DolphinDB 未配置，无法写入记忆。请先运行 /ddb:config。" }],
+          details: { error: "not_configured" },
+        };
+      }
+
+      const projectId = ctx.cwd || "default";
+      let embedding: number[] | undefined;
+      if (isEmbeddingConfigured()) {
+        try {
+          embedding = await embedOne(params.text, signal);
+        } catch {
+          /* embedding failed — store without vector (keyword-recallable) */
+        }
+      }
+
+      const id = `m-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}`;
+      try {
+        await retain(cfg, {
+          id,
+          projectId,
+          kind: params.kind || "fact",
+          text: params.text,
+          tags: params.tags,
+          sourceSession: sessionId,
+          embedding,
+        });
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err);
+        return {
+          content: [{ type: "text" as const, text: `写入记忆失败: ${msg}` }],
+          details: { ok: false, error: msg },
+        };
+      }
+
+      return {
+        content: [
+          {
+            type: "text" as const,
+            text: `✅ 已记住（${embedding ? "语义向量" : "全文"}模式）：${params.text.slice(0, 80)}`,
+          },
+        ],
+        details: { ok: true, id, embedded: !!embedding },
+      };
+    },
+  });
+
+  // ══════════════════════════════════════════════════════════════════════
+  // Tool: ddb_recall — semantic search over DolphinDB long-term memory
+  // ══════════════════════════════════════════════════════════════════════
+
+  pi.registerTool({
+    name: "ddb_recall",
+    label: "Recall (DolphinDB)",
+    description:
+      "从 DolphinDB 长期记忆中按语义检索与当前任务相关的事实/决策/偏好（项目级）。在开始任务、需要回忆用户偏好或过去决策时调用。",
+    promptSnippet: "从 DolphinDB 长期记忆按语义召回此项目相关的事实/决策/偏好",
+    promptGuidelines: [
+      "开始一个任务前，可用 ddb_recall 回忆本项目相关的偏好、约定、过去的决策，避免重复提问或违背既定约定。",
+    ],
+    parameters: Type.Object({
+      query: Type.String({ description: "检索意图的自然语言描述（例如：'这个项目的建表/分区约定'）" }),
+      top_k: Type.Optional(
+        Type.Number({ description: "返回条数，默认 6，范围 1-20", minimum: 1, maximum: 20 }),
+      ),
+    }),
+    async execute(_toolCallId, params, signal, _onUpdate, ctx) {
+      const cfg = loadConfig();
+      if (!cfg) {
+        return {
+          content: [{ type: "text" as const, text: "DolphinDB 未配置，无法检索记忆。请先运行 /ddb:config。" }],
+          details: { error: "not_configured" },
+        };
+      }
+
+      const projectId = ctx.cwd || "default";
+      let queryVec: number[] | undefined;
+      if (isEmbeddingConfigured()) {
+        try {
+          queryVec = await embedOne(params.query, signal);
+        } catch {
+          /* fall back to keyword recall */
+        }
+      }
+
+      const results = await recall(cfg, {
+        projectId,
+        queryVec,
+        queryText: queryVec ? undefined : params.query,
+        topK: params.top_k ?? 6,
+      });
+
+      if (results.length === 0) {
+        return {
+          content: [{ type: "text" as const, text: "（本项目暂无相关长期记忆）" }],
+          details: { count: 0 },
+        };
+      }
+
+      const md = results
+        .map((r, i) => `${i + 1}. [${r.kind}] ${r.text}${queryVec ? `  (相关度 ${r.score.toFixed(3)})` : ""}`)
+        .join("\n");
+
+      return {
+        content: [{ type: "text" as const, text: `从项目长期记忆召回 ${results.length} 条：\n${md}` }],
+        details: { count: results.length, mode: queryVec ? "semantic" : "keyword", results },
+      };
+    },
+  });
+
+  // ══════════════════════════════════════════════════════════════════════
   // Command: /ddb:config
   // ══════════════════════════════════════════════════════════════════════
 
@@ -233,8 +418,9 @@ export default function dolphinPI(pi: ExtensionAPI) {
 
       if (existing && configPath) {
         const mindStatus = mindCfg.token ? "已登录" : "未登录";
+        const embStatus = resolveEmbeddingConfig().apiKey ? "已配置" : "未配置";
         const action = await ctx.ui.select(
-          `当前: ${describeConfig(existing)} | DolphinMind: ${mindStatus}`,
+          `当前: ${describeConfig(existing)} | DolphinMind: ${mindStatus} | Embedding: ${embStatus}`,
           [
             "Modify DDB 修改 DolphinDB 连接",
             "Login Mind 登录 DolphinMind",
@@ -301,7 +487,11 @@ export default function dolphinPI(pi: ExtensionAPI) {
       );
       if (password === undefined) return;
 
-      const embeddingApiKey = existing?.embeddingApiKey;
+      const embeddingApiKey = await ctx.ui.input(
+        "DashScope API Key (语义记忆 embedding，可留空走全文模式):",
+        existing?.embeddingApiKey ?? process.env.DASHSCOPE_API_KEY ?? "",
+      );
+      if (embeddingApiKey === undefined) return;
 
       // ── Step 3: Scope ──────────────────────────────────────────────
 
@@ -322,7 +512,7 @@ export default function dolphinPI(pi: ExtensionAPI) {
         port: port || defaults.port,
         username: username || defaults.username,
         password: password || defaults.password,
-        embeddingApiKey,
+        embeddingApiKey: embeddingApiKey || undefined,
       };
 
       if (isProject) {
@@ -415,6 +605,29 @@ export default function dolphinPI(pi: ExtensionAPI) {
         }
       }
 
+      // Embedding (DashScope) — powers semantic memory
+      const emb = resolveEmbeddingConfig();
+      if (emb.apiKey) {
+        lines.push(`✅ 语义记忆 embedding: DashScope ${emb.model} (${emb.dims}维)`);
+      } else {
+        lines.push(`⚠️  语义记忆 embedding: 未配置 (记忆走全文模式；设 DASHSCOPE_API_KEY 或 /ddb:config)`);
+      }
+
+      // Memory store schema (DolphinDB)
+      if (cfg) {
+        try {
+          const st = await storeStatus(cfg);
+          if (st) {
+            lines.push(`✅ DolphinDB 记忆库: events=${st.events}  facts=${st.facts}  models=${st.models}`);
+          } else {
+            lines.push(`⊘  DolphinDB 记忆库: 尚未创建 (首次运行时自动建 dfs://dolphinpi)`);
+          }
+        } catch (err) {
+          const msg = err instanceof Error ? err.message.split("\n")[0] : String(err);
+          lines.push(`⚠️  DolphinDB 记忆库: 查询失败 (${msg})`);
+        }
+      }
+
       const status = allOk ? "✅ 全部检查通过" : "⚠️ 存在需要修复的问题";
       await ctx.ui.select(status, lines);
     },
@@ -427,9 +640,18 @@ export default function dolphinPI(pi: ExtensionAPI) {
   let lastErrorSuggestTime = 0;
 
   pi.on("tool_result", async (event, ctx) => {
-    if (event.toolName !== "bash") return;
+    const content = extractTextContent(event.content) ?? "";
 
-    const content = extractTextContent(event.content);
+    // Stream every tool result into the DolphinDB process log.
+    rec(ctx, {
+      eventType: "tool_result",
+      toolName: event.toolName,
+      isError: event.isError,
+      payload: content.slice(0, 500),
+    });
+
+    // Below: DDB error detection on bash output only (existing behavior).
+    if (event.toolName !== "bash") return;
     if (!content || !detectDDBError(content)) return;
 
     const now = Date.now();
@@ -454,15 +676,153 @@ export default function dolphinPI(pi: ExtensionAPI) {
   // ══════════════════════════════════════════════════════════════════════
 
   pi.on("session_shutdown", async () => {
+    if (activeCfg) {
+      try {
+        await flushEvents(activeCfg);
+      } catch {
+        /* best effort */
+      }
+    }
     closeConnection();
+  });
+
+  // ══════════════════════════════════════════════════════════════════════
+  // Events: agent loop + tool calls → DolphinDB process stream
+  // ══════════════════════════════════════════════════════════════════════
+
+  pi.on("tool_call", async (event, ctx) => {
+    rec(ctx, {
+      eventType: "tool_call",
+      toolName: event.toolName,
+      payload: safeJson(event.input).slice(0, 500),
+    });
+  });
+
+  pi.on("turn_start", async () => {
+    lastTurnStart = Date.now();
+  });
+
+  pi.on("turn_end", async (event, ctx) => {
+    const usage = (event.message as { usage?: Record<string, number> } | undefined)?.usage ?? {};
+    const ctxTokens = ctx.getContextUsage()?.tokens ?? undefined;
+    rec(ctx, {
+      eventType: "turn_end",
+      model: modelName(ctx),
+      inputTokens: usage.inputTokens ?? usage.input_tokens ?? 0,
+      outputTokens: usage.outputTokens ?? usage.output_tokens ?? 0,
+      latencyMs: lastTurnStart ? Date.now() - lastTurnStart : 0,
+      payload: `turn=${event.turnIndex} ctxTokens=${ctxTokens ?? "?"}`,
+    });
+  });
+
+  pi.on("agent_start", async (_event, ctx) => {
+    rec(ctx, { eventType: "agent_start" });
+  });
+
+  pi.on("agent_end", async (event, ctx) => {
+    rec(ctx, { eventType: "agent_end", payload: `messages=${event.messages.length}` });
+    // Flush at the end of each agent run so events land promptly.
+    if (activeCfg) flushEvents(activeCfg).catch(() => {});
+  });
+
+  // ══════════════════════════════════════════════════════════════════════
+  // Event: before_agent_start — auto-recall relevant memory into context
+  // ══════════════════════════════════════════════════════════════════════
+
+  pi.on("before_agent_start", async (event, ctx) => {
+    const cfg = activeCfg;
+    if (!cfg) return;
+
+    const projectId = ctx.cwd || "default";
+    const parts: string[] = [];
+
+    try {
+      // (1) First prompt of the session: carry over the latest mental model from
+      //     prior sessions in this project (Phase 3 — cross-session continuity).
+      if (!modelInjected) {
+        modelInjected = true;
+        try {
+          const model = await getProjectModel(cfg, projectId);
+          if (model?.summary) {
+            parts.push("🧠 上次在本项目的工作记忆（mental model）：\n" + model.summary);
+          }
+        } catch {
+          /* ignore */
+        }
+      }
+
+      // (2) Every prompt: recall semantically-relevant long-term facts.
+      let queryVec: number[] | undefined;
+      if (isEmbeddingConfigured()) {
+        try {
+          queryVec = await embedOne(event.prompt);
+        } catch {
+          /* fall back to keyword recall */
+        }
+      }
+      const facts = await recall(cfg, {
+        projectId,
+        queryVec,
+        queryText: queryVec ? undefined : event.prompt,
+        topK: 5,
+      });
+      if (facts.length > 0) {
+        parts.push(
+          "📌 从本项目的 DolphinDB 长期记忆召回（供参考，未必都用得上）：\n" +
+            facts.map((f) => `- [${f.kind}] ${f.text}`).join("\n"),
+        );
+      }
+
+      if (parts.length === 0) return;
+      return {
+        message: { customType: "ddb-memory", content: parts.join("\n\n"), display: false },
+      };
+    } catch {
+      // Memory injection must never block the turn.
+      return;
+    }
+  });
+
+  // ══════════════════════════════════════════════════════════════════════
+  // Event: session_compact — persist the compaction summary as a mental model
+  // ══════════════════════════════════════════════════════════════════════
+
+  pi.on("session_compact", async (event, ctx) => {
+    const cfg = activeCfg;
+    if (!cfg) return;
+
+    const entry = event.compactionEntry as { summary?: string; tokensBefore?: number } | undefined;
+    const summary = entry?.summary;
+    if (!summary) return;
+
+    try {
+      await putSessionModel(cfg, {
+        projectId: ctx.cwd || "default",
+        sessionId,
+        summary,
+        tokenCount: entry?.tokensBefore ?? 0,
+      });
+      rec(ctx, { eventType: "session_compact", payload: `mental model saved (tokensBefore=${entry?.tokensBefore ?? 0})` });
+    } catch {
+      /* best effort */
+    }
   });
 
   // ══════════════════════════════════════════════════════════════════════
   // Event: session_start — show config status in footer
   // ══════════════════════════════════════════════════════════════════════
 
-  pi.on("session_start", async (_event, ctx) => {
+  pi.on("session_start", async (event, ctx) => {
     const cfg = loadConfig();
+    activeCfg = cfg;
+    modelInjected = false;
+
+    // Provision the DolphinDB schema (best-effort) and log the session start.
+    if (cfg) {
+      ensureSchema(cfg).catch(() => {});
+      rec(ctx, { eventType: "session_start", payload: event.reason });
+    }
+
     const mindOK = isDolphinMindConfigured();
 
     if (mindOK && cfg) {

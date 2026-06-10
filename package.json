@@ -1,14 +1,17 @@
 {
   "name": "dolphinpi",
   "version": "1.0.1",
-  "description": "DolphinDB 智能编程助手 — 集成 RAG 文档检索与脚本执行。一条命令安装，无需额外配置。",
+  "description": "DolphinDB 智能编程助手 — RAG 文档检索 + 脚本执行 + DolphinDB 原生长期记忆与过程可观测。一条命令安装。",
   "keywords": [
     "pi-package",
     "dolphindb",
     "dolphinmind",
     "rag",
     "coding-agent",
-    "ai-assistant"
+    "ai-assistant",
+    "memory",
+    "embedding",
+    "vector-search"
   ],
   "author": "DolphinDB",
   "license": "MIT",
