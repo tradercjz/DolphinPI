@@ -14,7 +14,15 @@
  *   dolphinpi -c               # 继续上次会话
  */
 
-const { existsSync, mkdirSync, symlinkSync, writeFileSync } = require("node:fs");
+const {
+  existsSync,
+  lstatSync,
+  mkdirSync,
+  readlinkSync,
+  symlinkSync,
+  unlinkSync,
+  writeFileSync,
+} = require("node:fs");
 const { homedir } = require("node:os");
 const { join, dirname } = require("node:path");
 const { spawnSync } = require("node:child_process");
@@ -64,29 +72,61 @@ if (!existsSync(CONFIG_FILE)) {
 }
 
 // ─── 3. 注册扩展到 pi ──────────────────────────────────────────────────
+// pi >=0.78 的资源发现根目录是 agentDir（默认 ~/.pi/agent，可被
+// PI_CODING_AGENT_DIR 覆盖），扩展/skill 必须放在其下的
+// extensions/ 与 skills/ 子目录。
 
 const PKG_DIR = join(__dirname, "..");
-const PI_HOME = join(homedir(), ".pi");
+const PI_AGENT_DIR =
+  process.env.PI_CODING_AGENT_DIR || join(homedir(), ".pi", "agent");
+
+function isSymlink(p) {
+  try {
+    return lstatSync(p).isSymbolicLink();
+  } catch (_e) {
+    return false;
+  }
+}
 
 function ensureSymlink(target, linkPath) {
-  if (!existsSync(linkPath)) {
-    mkdirSync(dirname(linkPath), { recursive: true, mode: 0o755 });
+  // 已是指向 target 的软链则跳过；指向别处（如旧版本安装路径）则重建
+  if (isSymlink(linkPath)) {
     try {
-      symlinkSync(target, linkPath, "dir");
+      if (readlinkSync(linkPath) === target) return;
+      unlinkSync(linkPath);
     } catch (_e) {
-      // Already exists (race) or platform doesn't support symlinks — non-fatal
+      return;
+    }
+  } else if (existsSync(linkPath)) {
+    return; // 用户自己的真实目录，不动
+  }
+  mkdirSync(dirname(linkPath), { recursive: true, mode: 0o755 });
+  try {
+    symlinkSync(target, linkPath, "dir");
+  } catch (_e) {
+    // Already exists (race) or platform doesn't support symlinks — non-fatal
+  }
+}
+
+function removeStaleSymlink(linkPath, target) {
+  // 清理旧版本错误建在 ~/.pi/{extensions,skills} 下的软链
+  if (isSymlink(linkPath)) {
+    try {
+      if (readlinkSync(linkPath) === target) unlinkSync(linkPath);
+    } catch (_e) {
+      // non-fatal
     }
   }
 }
 
-ensureSymlink(
-  join(PKG_DIR, "extensions", "dolphinpi"),
-  join(PI_HOME, "extensions", "dolphinpi"),
-);
-ensureSymlink(
-  join(PKG_DIR, "skills", "dolphinpi"),
-  join(PI_HOME, "skills", "dolphinpi"),
-);
+const EXT_SRC = join(PKG_DIR, "extensions", "dolphinpi");
+const SKILL_SRC = join(PKG_DIR, "skills", "dolphinpi");
+
+ensureSymlink(EXT_SRC, join(PI_AGENT_DIR, "extensions", "dolphinpi"));
+ensureSymlink(SKILL_SRC, join(PI_AGENT_DIR, "skills", "dolphinpi"));
+
+removeStaleSymlink(join(homedir(), ".pi", "extensions", "dolphinpi"), EXT_SRC);
+removeStaleSymlink(join(homedir(), ".pi", "skills", "dolphinpi"), SKILL_SRC);
 
 // ─── 4. 启动 pi ────────────────────────────────────────────────────────
 
