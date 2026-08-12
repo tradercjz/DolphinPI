@@ -648,6 +648,37 @@ export default function dolphinPI(pi: ExtensionAPI) {
   });
 
   // ══════════════════════════════════════════════════════════════════════
+  // Event: session_compact — re-inject DDB session state after compaction
+  // ══════════════════════════════════════════════════════════════════════
+
+  pi.on("session_compact", async (_event, ctx) => {
+    const cfg = loadConfig();
+    if (!cfg) return;
+    try {
+      const outcome = await executeScript(cfg, "objs()");
+      const summary = summarizeResult(outcome.result, ctx.cwd);
+      pi.sendMessage(
+        {
+          customType: "ddb-session-state",
+          content: [
+            {
+              type: "text" as const,
+              text:
+                `[上下文压缩后 DolphinDB 会话状态快照] 连接 ${cfg.host}:${cfg.port}，` +
+                `session id ${outcome.sessionId ?? "(unknown)"}。服务端会话内的变量未受压缩影响，当前清单：\n` +
+                summary.text,
+            },
+          ],
+          display: false,
+        },
+        { deliverAs: "nextTurn" },
+      );
+    } catch {
+      // Connection unavailable — nothing to inject; the next execute will surface it.
+    }
+  });
+
+  // ══════════════════════════════════════════════════════════════════════
   // Event: session_shutdown — cleanup DDB connection
   // ══════════════════════════════════════════════════════════════════════
 
