@@ -116,8 +116,16 @@ export function getSessionInfo(): SessionInfo {
 
 /**
  * Close the current connection (e.g., on shutdown / reconfig).
+ * Calls disconnect() to release the WebSocket so the process can exit.
  */
 export function closeConnection(): void {
+  if (_ddb) {
+    try {
+      _ddb.disconnect();
+    } catch {
+      // already disconnected
+    }
+  }
   _ddb = null;
   _lastConfigKey = "";
   _recreated = false;

@@ -1052,6 +1052,18 @@ export default function dolphinPI(pi: ExtensionAPI) {
   });
 
   // ══════════════════════════════════════════════════════════════════════
+  // Event: agent_settled — disconnect DDB after agent finishes (headless exit)
+  // ══════════════════════════════════════════════════════════════════════
+
+  pi.on("agent_settled", async () => {
+    // In print/headless mode, the open WebSocket prevents process exit.
+    // Disconnect when the agent has fully settled and no more work is pending.
+    if (reportSubmitted) {
+      closeConnection();
+    }
+  });
+
+  // ══════════════════════════════════════════════════════════════════════
   // Event: session_shutdown — cleanup DDB connection
   // ══════════════════════════════════════════════════════════════════════
 
