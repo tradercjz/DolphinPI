@@ -845,11 +845,49 @@ export default function dolphinPI(pi: ExtensionAPI) {
 
   let lastErrorSuggestTime = 0;
   let consecutiveExecErrors = 0;
+  let totalExecutes = 0;
+  let budgetWarned20 = false;
+  let budgetWarned30 = false;
 
   pi.on("tool_result", async (event, ctx) => {
+    // ── Track report submission ───────────────────────────────────────
+    if (event.toolName === "dolphindb_report") {
+      reportSubmitted = true;
+      return;
+    }
+
     // ── Consecutive-failure intervention for dolphindb_execute ────────
     if (event.toolName === "dolphindb_execute") {
+      totalExecutes += 1;
       const text = extractTextContent(event.content);
+
+      // Execution budget warnings
+      if (totalExecutes >= 30 && !budgetWarned30) {
+        budgetWarned30 = true;
+        const base = Array.isArray(event.content)
+          ? event.content.filter((b) => b.type === "text" || b.type === "image")
+          : [];
+        return {
+          content: [
+            ...(base as Array<{ type: "text"; text: string } | { type: "image"; data: string; mimeType: string }>),
+            {
+              type: "text" as const,
+              text:
+                `\n⚠️ 已执行 ${totalExecutes} 次脚本，远超正常量。很可能在反复试错。` +
+                `请立即总结已有结果：如果已有足够数据产出回测报告，调用 dolphindb_report 提交并停止；` +
+                `如果策略无法实现，也调用 dolphindb_report 说明原因。不要再继续探索。`,
+            },
+          ],
+        };
+      }
+      if (totalExecutes >= 20 && !budgetWarned20) {
+        budgetWarned20 = true;
+        ctx.ui.notify(
+          `⚠️ 已执行 ${totalExecutes} 次脚本。考虑总结结果或提交报告，避免过度试错。`,
+          "warning",
+        );
+      }
+
       if (text && text.includes("DolphinDB 执行错误")) {
         consecutiveExecErrors += 1;
         if (consecutiveExecErrors >= 2) {
@@ -916,6 +954,23 @@ export default function dolphinPI(pi: ExtensionAPI) {
   });
 
   // ══════════════════════════════════════════════════════════════════════
+  // Event: tool_call — hard stop after report, execution budget guard
+  // ══════════════════════════════════════════════════════════════════════
+
+  let reportSubmitted = false;
+
+  pi.on("tool_call", async (event) => {
+    // Once dolphindb_report has been called, block all subsequent dolphindb tools.
+    if (reportSubmitted && event.toolName.startsWith("dolphindb_") && event.toolName !== "dolphindb_report") {
+      return {
+        block: true,
+        reason: "回测报告已提交，任务已完成。停止调用所有工具。",
+        terminate: true,
+      };
+    }
+  });
+
+  // ══════════════════════════════════════════════════════════════════════
   // Event: resources_discover — inject persistent lessons (Continual Harness)
   // ══════════════════════════════════════════════════════════════════════
 
@@ -954,6 +1009,45 @@ export default function dolphinPI(pi: ExtensionAPI) {
       );
     } catch {
       // Connection unavailable — nothing to inject; the next execute will surface it.
+    }
+  });
+
+  // ══════════════════════════════════════════════════════════════════════
+  // Event: before_agent_start — inject data catalog for efficiency
+  // ══════════════════════════════════════════════════════════════════════
+
+  let dataCatalogCache: string | null = null;
+
+  pi.on("before_agent_start", async (_event, ctx) => {
+    // After report is submitted, don't inject anything further.
+    if (reportSubmitted) return;
+
+    const cfg = loadConfig();
+    if (!cfg) return;
+
+    // Build data catalog once per session (cache avoids repeated queries).
+    if (dataCatalogCache === null) {
+      try {
+        const dbs = await executeScript(cfg, "getClusterDFSDatabases()");
+        const dbList = Array.isArray(dbs.result) ? (dbs.result as string[]) : [];
+        // Filter to likely-relevant databases for backtesting.
+        const interesting = dbList.filter((d) =>
+          /MktEqud|KLine|OHLC|stock|Stock|SH_TSDB|Level1|factor|Factor|TSDB_STOCK|GTA|trade/i.test(d),
+        );
+        const summary = interesting.length > 0
+          ? interesting.slice(0, 20).join("\n")
+          : dbList.slice(0, 20).join("\n");
+        dataCatalogCache =
+          `\n[DolphinDB 数据目录] 服务器上有 ${dbList.length} 个分布式数据库。` +
+          `回测相关的主要数据库（自动探测，可能不完全准确）：\n${summary}\n` +
+          `用 dolphindb_check_data 验证具体表的行数、日期范围和列结构。\n`;
+      } catch {
+        dataCatalogCache = "";
+      }
+    }
+
+    if (dataCatalogCache) {
+      return { systemPrompt: dataCatalogCache };
     }
   });
 
