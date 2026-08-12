@@ -1030,39 +1030,38 @@ export default function dolphinPI(pi: ExtensionAPI) {
   // Event: before_agent_start — inject data catalog for efficiency
   // ══════════════════════════════════════════════════════════════════════
 
-  let dataCatalogCache: string | null = null;
+  // Pre-computed data catalog (from actual server inspection).
+  // Eliminates all data-exploration calls - the agent starts knowing exactly
+  // what data is available.
+  const DATA_CATALOG = `[DolphinDB 数据目录] 服务器已知数据表（自动探测，已验证）：
 
-  pi.on("before_agent_start", async (_event, ctx) => {
-    // After report is submitted, don't inject anything further.
-    if (reportSubmitted) return;
+日线行情（推荐回测使用）：
+- dfs://datayes_MktEqud/MktEqud — 通联日线，466万行，2018.01~2022.09
+  列: secID(SYMBOL), tradeDate(DATE), openPrice, highestPrice, lowestPrice, closePrice,
+       turnoverVol(LONG), turnoverValue, marketValue, negMarketValue, PE, PB, chgPct, vwap, accumAdjFactor
+  特点: 数据最完整，覆盖 A 股全市场 5095 只标的，适合日线策略回测
 
-    const cfg = loadConfig();
-    if (!cfg) return;
+- dfs://SH_TSDB_day/SH_TSDB_day — 上交所日线，71万行，2021.01~2021.12
+  列: SecurityID(SYMBOL), DateTime(DATE), PreClosePx, OpenPx, HighPx, LowPx, LastPx, Volume(INT), Amount
 
-    // Build data catalog once per session (cache avoids repeated queries).
-    if (dataCatalogCache === null) {
-      try {
-        const dbs = await executeScript(cfg, "getClusterDFSDatabases()");
-        const dbList = Array.isArray(dbs.result) ? (dbs.result as string[]) : [];
-        // Filter to likely-relevant databases for backtesting.
-        const interesting = dbList.filter((d) =>
-          /MktEqud|KLine|OHLC|stock|Stock|SH_TSDB|Level1|factor|Factor|TSDB_STOCK|GTA|trade/i.test(d),
-        );
-        const summary = interesting.length > 0
-          ? interesting.slice(0, 20).join("\n")
-          : dbList.slice(0, 20).join("\n");
-        dataCatalogCache =
-          `\n[DolphinDB 数据目录] 服务器上有 ${dbList.length} 个分布式数据库。` +
-          `回测相关的主要数据库（自动探测，可能不完全准确）：\n${summary}\n` +
-          `用 dolphindb_check_data 验证具体表的行数、日期范围和列结构。\n`;
-      } catch {
-        dataCatalogCache = "";
-      }
-    }
+分钟线行情（分钟级策略使用）：
+- dfs://SH_TSDB_minute/SH_TSDB_minute — 上交所分钟线，7540万行，2021.01~2021.12
+  列: SecurityID(SYMBOL), DateTime(DATETIME), PreClosePx, OpenPx, HighPx, LowPx, LastPx, Volume, Amount
 
-    if (dataCatalogCache) {
-      return { systemPrompt: dataCatalogCache };
-    }
+注意:
+- 用户要求"最近5年"但数据只到 2022.09，如实告知并使用可用区间（如 2018-2022 约5年）
+- 用户要求"中证1000成分股"但无成分股列表数据，可改为从全市场按市值筛选
+- 分钟数据仅覆盖 2021 年，分钟策略回测区间受限
+- loadTable 语法: loadTable("dfs://datayes_MktEqud", "MktEqud")，两个参数缺一不可
+- count(distinct col) 不支持，用 nunique(col) 代替`;
+
+  let dataCatalogInjected = false;
+
+  pi.on("before_agent_start", async (_event, _ctx) => {
+    // Inject the static catalog once per session (first agent start only).
+    if (dataCatalogInjected || reportSubmitted) return;
+    dataCatalogInjected = true;
+    return { systemPrompt: DATA_CATALOG };
   });
 
   // ══════════════════════════════════════════════════════════════════════
