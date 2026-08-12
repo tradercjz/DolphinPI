@@ -104,6 +104,8 @@ def analyze_session(path: str) -> dict:
                 calls[name] = calls.get(name, 0) + 1
                 if name == "dolphindb_search":
                     search_queries.append(str(b.get("arguments", {}).get("question", ""))[:80])
+                if name == "dolphindb_report":
+                    final_texts.append(str(b.get("arguments", {}).get("summary", "")))
             elif bt == "text" and role == "assistant":
                 final_texts.append(b.get("text", ""))
 
