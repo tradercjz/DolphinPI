@@ -972,13 +972,13 @@ export default function dolphinPI(pi: ExtensionAPI) {
         terminate: true,
       };
     }
-    // Hard budget cap: after 35 executes, force the agent to wrap up.
-    if (executeBudgetExhausted && event.toolName === "dolphindb_execute") {
+    // Hard budget cap: after budget exhaustion, block all dolphindb tools except report.
+    if (executeBudgetExhausted && event.toolName.startsWith("dolphindb_") && event.toolName !== "dolphindb_report") {
       return {
         block: true,
         reason:
-          "执行预算已耗尽（35 次）。不要再执行脚本。立即用 dolphindb_report 提交已有结果：" +
-          "成功了就总结指标，没成功就说明原因和障碍。调用 dolphindb_report 后任务即完成。",
+          "执行预算已耗尽。不要再调用任何 dolphindb 工具。唯一的下一步是调用 dolphindb_report：" +
+          "成功了就总结已有的回测指标，没成功就说明遇到的障碍。调用 dolphindb_report 后任务即完成。",
         terminate: true,
       };
     }
