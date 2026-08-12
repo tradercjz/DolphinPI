@@ -1027,44 +1027,6 @@ export default function dolphinPI(pi: ExtensionAPI) {
   });
 
   // ══════════════════════════════════════════════════════════════════════
-  // Event: before_agent_start — inject data catalog for efficiency
-  // ══════════════════════════════════════════════════════════════════════
-
-  // Pre-computed data catalog (from actual server inspection).
-  // Eliminates all data-exploration calls - the agent starts knowing exactly
-  // what data is available.
-  const DATA_CATALOG = `[DolphinDB 数据目录] 服务器已知数据表（自动探测，已验证）：
-
-日线行情（推荐回测使用）：
-- dfs://datayes_MktEqud/MktEqud — 通联日线，466万行，2018.01~2022.09
-  列: secID(SYMBOL), tradeDate(DATE), openPrice, highestPrice, lowestPrice, closePrice,
-       turnoverVol(LONG), turnoverValue, marketValue, negMarketValue, PE, PB, chgPct, vwap, accumAdjFactor
-  特点: 数据最完整，覆盖 A 股全市场 5095 只标的，适合日线策略回测
-
-- dfs://SH_TSDB_day/SH_TSDB_day — 上交所日线，71万行，2021.01~2021.12
-  列: SecurityID(SYMBOL), DateTime(DATE), PreClosePx, OpenPx, HighPx, LowPx, LastPx, Volume(INT), Amount
-
-分钟线行情（分钟级策略使用）：
-- dfs://SH_TSDB_minute/SH_TSDB_minute — 上交所分钟线，7540万行，2021.01~2021.12
-  列: SecurityID(SYMBOL), DateTime(DATETIME), PreClosePx, OpenPx, HighPx, LowPx, LastPx, Volume, Amount
-
-注意:
-- 用户要求"最近5年"但数据只到 2022.09，如实告知并使用可用区间（如 2018-2022 约5年）
-- 用户要求"中证1000成分股"但无成分股列表数据，可改为从全市场按市值筛选
-- 分钟数据仅覆盖 2021 年，分钟策略回测区间受限
-- loadTable 语法: loadTable("dfs://datayes_MktEqud", "MktEqud")，两个参数缺一不可
-- count(distinct col) 不支持，用 nunique(col) 代替`;
-
-  let dataCatalogInjected = false;
-
-  pi.on("before_agent_start", async (_event, _ctx) => {
-    // Inject the static catalog once per session (first agent start only).
-    if (dataCatalogInjected || reportSubmitted) return;
-    dataCatalogInjected = true;
-    return { systemPrompt: DATA_CATALOG };
-  });
-
-  // ══════════════════════════════════════════════════════════════════════
   // Event: agent_settled — disconnect DDB after agent finishes (headless exit)
   // ══════════════════════════════════════════════════════════════════════
 
