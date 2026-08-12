@@ -73,13 +73,22 @@ function stripComments(script: string): string {
     .replace(/\/\/[^\n]*/g, "");
 }
 
+/**
+ * Neutralize namespace-qualified calls such as `Backtest::dropBacktestEngine(`.
+ * Plugin functions manage plugin-internal in-memory objects and are not
+ * server-destructive, so they must not trigger the guard.
+ */
+function stripNamespacedCalls(script: string): string {
+  return script.replace(/\b[A-Za-z_][A-Za-z0-9_]*(::[A-Za-z_][A-Za-z0-9_]*)+\s*\(/g, "plugin_call(");
+}
+
 export interface MutationCheck {
   hits: Array<{ label: string; detail: string }>;
   isDestructive: boolean;
 }
 
 export function detectMutation(script: string): MutationCheck {
-  const stripped = stripComments(script);
+  const stripped = stripNamespacedCalls(stripComments(script));
   const hits: Array<{ label: string; detail: string }> = [];
   for (const { pattern, label, detail } of DESTRUCTIVE_PATTERNS) {
     if (pattern.test(stripped)) {
