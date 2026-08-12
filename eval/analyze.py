@@ -26,6 +26,26 @@ METRIC_PATTERNS = {
 }
 
 
+def _extract_floats(text: str) -> list[float]:
+    """Extract numeric values from text, normalizing percentages to comparable floats."""
+    nums = []
+    for m in re.finditer(r"-?\d+(?:\.\d+)?%?", text):
+        raw = m.group()
+        is_pct = raw.endswith("%")
+        try:
+            val = float(raw.rstrip("%"))
+        except ValueError:
+            continue
+        if is_pct:
+            # Keep percentage as-is (e.g., "1.28%" → 1.28) for comparison;
+            # raw query results often show 0.0128 which we also normalize.
+            nums.append(val)
+            nums.append(val / 100)  # also try the decimal form
+        else:
+            nums.append(val)
+    return nums
+
+
 def find_session(name_prefix: str) -> str | None:
     matches = []
     for f in sorted(glob.glob(os.path.join(SESSION_DIR, "*.jsonl"))):
@@ -90,13 +110,15 @@ def analyze_session(path: str) -> dict:
     all_text = "\n".join(final_texts)
     metrics = {k: bool(re.search(p, all_text, re.I)) for k, p in METRIC_PATTERNS.items()}
 
-    # Data-grounded verification: numbers in the final report must appear in
-    # prior tool results (real executions), not be invented.
+    # Data-grounded verification: numbers in the final report should trace
+    # to real execution outputs. Normalize to float values and match with
+    # tolerance, because the agent formats numbers differently (0.0128 → "1.28%").
     report = "\n".join(final_texts[-2:])
-    report_nums = set(re.findall(r"-?\d+(?:\.\d+)?%", report))
+    report_nums = _extract_floats(report)
+    tool_nums = _extract_floats(tool_result_text)
     grounded = None
     if report_nums:
-        found = sum(1 for n in report_nums if n in tool_result_text)
+        found = sum(1 for rn in report_nums if any(abs(rn - tn) <= max(0.01, abs(tn) * 0.02) for tn in tool_nums))
         grounded = found / len(report_nums)
     simulated = bool(re.search(r"模拟数据|合成数据|模拟行情|随机生成", all_text))
 

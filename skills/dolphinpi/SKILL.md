@@ -17,7 +17,8 @@ description: DolphinDB 编程助手 — 集成 DolphinMind RAG 知识库检索�
 6. **脚本执行** (`dolphindb_execute`) — 通过 WebSocket 在服务器上执行脚本
 7. **状态检查** (`dolphindb_inspect`) — 查看会话内变量/表清单和表结构
 8. **数据验证** (`dolphindb_check_data`) — 回测前验证数据覆盖（行数/日期范围/标的数）
-9. **错误修复** — 脚本报错后自动提示检索
+9. **报告提交** (`dolphindb_report`) — 提交最终回测报告并标记任务完成
+10. **错误修复** — 脚本报错后自动提示检索
 
 ## 会话状态语义（重要）
 
@@ -125,7 +126,8 @@ export DOLPHINPI_DOLPHINMIND_TOKEN=<jwt>
 5. 基于检索到的文档编写代码，尽量复用会话内已有变量
 6. **调用 dolphindb_execute 执行验证**
 7. 如有报错，检索错误信息 → 修复 → 重新执行
-8. 任务结束后可运行 `/ddb:refine` 沉淀本次会话的经验
+8. 指标计算完成后，调用 `dolphindb_report` 提交报告，然后停止——不再调用任何工具
+9. 任务结束后可运行 `/ddb:refine` 沉淀本次会话的经验
 
 ## 注意事项
 

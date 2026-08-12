@@ -24,7 +24,7 @@
  * Auth: Bearer <token> (token obtained via login with username+password)
  */
 
-import { copyFileSync, existsSync } from "node:fs";
+import { copyFileSync, existsSync, mkdirSync, writeFileSync } from "node:fs";
 import path from "node:path";
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { Type } from "typebox";
@@ -373,6 +373,12 @@ export default function dolphinPI(pi: ExtensionAPI) {
       symColumn: Type.Optional(
         Type.String({ description: "标的列名（如 secID/symbol）。给出后返回去重标的数量。" }),
       ),
+      requiredStartDate: Type.Optional(
+        Type.String({ description: "用户要求的回测起始日期（如 2020-01-01），用于判定数据是否充分" }),
+      ),
+      requiredEndDate: Type.Optional(
+        Type.String({ description: "用户要求的回测结束日期（如 2025-01-01），用于判定数据是否充分" }),
+      ),
     }),
     async execute(_toolCallId, params, _signal, _onUpdate, ctx) {
       const cfg = loadConfig();
@@ -416,9 +422,37 @@ export default function dolphinPI(pi: ExtensionAPI) {
         const cols = await executeScript(cfg, `select name, typeString from schema(${expr}).colDefs`);
         parts.push(``, `列清单:`, summarizeResult(cols.result, ctx.cwd).text);
 
+        // Sufficiency check against user-requested date range
+        let sufficient = true;
+        const statsRow = Array.isArray(stats.result) ? (stats.result as Array<Record<string, unknown>>)[0] : null;
+        if (statsRow && params.requiredStartDate) {
+          const minDate = String(statsRow.minDate ?? "");
+          const maxDate = String(statsRow.maxDate ?? "");
+          if (minDate && minDate > params.requiredStartDate.replace(/-/g, ".")) {
+            sufficient = false;
+            parts.push(
+              ``,
+              `⚠️ 数据起始日期 ${minDate} 晚于回测要求起始 ${params.requiredStartDate}，数据覆盖不足。`,
+            );
+          }
+          if (params.requiredEndDate && maxDate && maxDate < params.requiredEndDate.replace(/-/g, ".")) {
+            sufficient = false;
+            parts.push(
+              ``,
+              `⚠️ 数据结束日期 ${maxDate} 早于回测要求结束 ${params.requiredEndDate}，数据覆盖不足。`,
+            );
+          }
+          if (!sufficient) {
+            parts.push(
+              ``,
+              `**禁止用模拟/合成数据冒充回测结果。** 请如实告知用户数据覆盖不足，给出替代方案（缩短区间、更换标的池），由用户选择。`,
+            );
+          }
+        }
+
         return {
           content: [{ type: "text" as const, text: parts.join("\n") }],
-          details: { ok: true },
+          details: { ok: true, sufficient },
         };
       } catch (err) {
         const msg = err instanceof Error ? err.message : String(err);
@@ -427,6 +461,59 @@ export default function dolphinPI(pi: ExtensionAPI) {
           details: { ok: false, error: msg },
         };
       }
+    },
+  });
+
+  // ══════════════════════════════════════════════════════════════════════
+  // Tool: dolphindb_report — submit final report and signal completion
+  // ══════════════════════════════════════════════════════════════════════
+
+  pi.registerTool({
+    name: "dolphindb_report",
+    label: "DolphinDB Report",
+    description:
+      "提交回测最终报告并标记任务完成。调用此工具后停止所有进一步操作（不再调用任何工具）。" +
+      "报告必须包含关键指标（收益率、最大回撤、胜率等），且所有数字来自真实 dolphindb_execute 查询结果。",
+    promptSnippet:
+      "提交最终回测报告，调用后即完成任务",
+    promptGuidelines: [
+      "当回测完成、指标已计算出来后，调用 dolphindb_report 提交报告，然后停止——不再调用任何工具或继续探索。",
+      "报告中每个数字必须来自 dolphindb_execute 的实际查询结果，不得凭空编写。",
+      "如果因数据不足无法完成回测，也要调用 dolphindb_report 说明原因和替代方案。",
+    ],
+    parameters: Type.Object({
+      summary: Type.String({
+        description: "回测结果摘要（markdown 格式），包含策略描述、关键指标表格、关键观察。",
+      }),
+      dataSource: Type.Optional(
+        Type.String({ description: "使用的数据源（如 dfs://datayes_MktEqud/MktEqud），用于验证真实性" }),
+      ),
+      simulated: Type.Optional(
+        Type.Boolean({ description: "是否使用了模拟/合成数据。默认 false。" }),
+      ),
+    }),
+    async execute(_toolCallId, params, _signal, _onUpdate, ctx) {
+      const dir = path.join(ctx.cwd, ".dolphinpi", "reports");
+      try {
+        mkdirSync(dir, { recursive: true });
+      } catch {
+        // dir may already exist
+      }
+      const ts = new Date().toISOString().replace(/[:.]/g, "-");
+      const file = path.join(dir, `report-${ts}.md`);
+      writeFileSync(file, params.summary, "utf-8");
+
+      const simFlag = params.simulated ? "[⚠️ 模拟数据]" : "[✓ 真实数据]";
+
+      return {
+        content: [{
+          type: "text" as const,
+          text:
+            `${simFlag} 报告已保存到 ${file}。\n\n` +
+            `任务已完成。现在请停止所有工具调用，向用户呈现最终报告摘要即可。`,
+        }],
+        details: { ok: true, reportPath: file, simulated: params.simulated ?? false },
+      };
     },
   });
 
@@ -783,6 +870,23 @@ export default function dolphinPI(pi: ExtensionAPI) {
             ],
           };
         }
+      } else if (text && /模拟数据|合成数据|模拟行情|随机生成|rand\(/.test(text)) {
+        consecutiveExecErrors = 0;
+        const base = Array.isArray(event.content)
+          ? event.content.filter((b) => b.type === "text" || b.type === "image")
+          : [];
+        return {
+          content: [
+            ...(base as Array<{ type: "text"; text: string } | { type: "image"; data: string; mimeType: string }>),
+            {
+              type: "text" as const,
+              text:
+                "\n⚠️ 检测到模拟/合成数据生成。回测结果必须基于真实数据。" +
+                "如果真实数据覆盖不足，请用 dolphindb_check_data 确认范围，" +
+                "如实告知用户并给出替代方案，不要用模拟数据冒充回测结果。",
+            },
+          ],
+        };
       } else if (text) {
         consecutiveExecErrors = 0;
       }
