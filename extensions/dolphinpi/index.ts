@@ -24,6 +24,8 @@
  * Auth: Bearer <token> (token obtained via login with username+password)
  */
 
+import { existsSync } from "node:fs";
+import path from "node:path";
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { Type } from "typebox";
 import {
@@ -580,8 +582,38 @@ export default function dolphinPI(pi: ExtensionAPI) {
   // ══════════════════════════════════════════════════════════════════════
 
   let lastErrorSuggestTime = 0;
+  let consecutiveExecErrors = 0;
 
   pi.on("tool_result", async (event, ctx) => {
+    // ── Consecutive-failure intervention for dolphindb_execute ────────
+    if (event.toolName === "dolphindb_execute") {
+      const text = extractTextContent(event.content);
+      if (text && text.includes("DolphinDB 执行错误")) {
+        consecutiveExecErrors += 1;
+        if (consecutiveExecErrors >= 2) {
+          const base = Array.isArray(event.content)
+            ? event.content.filter((b) => b.type === "text" || b.type === "image")
+            : [];
+          const nudge = [
+            "",
+            `⚠️ 已连续 ${consecutiveExecErrors} 次执行失败。停止直接改代码重试，按以下顺序处理：`,
+            "1. 用 dolphindb_search 检索错误信息中的关键词（函数名、错误短语），获取官方文档和正确用法；",
+            "2. 如涉及变量/表引用，用 dolphindb_inspect 确认当前会话里有哪些可用对象；",
+            "3. 基于检索到的文档修改脚本后再执行。盲目重试会浪费大量时间。",
+          ].join("\n");
+          return {
+            content: [
+              ...(base as Array<{ type: "text"; text: string } | { type: "image"; data: string; mimeType: string }>),
+              { type: "text" as const, text: nudge },
+            ],
+          };
+        }
+      } else if (text) {
+        consecutiveExecErrors = 0;
+      }
+      return;
+    }
+
     if (event.toolName !== "bash") return;
 
     const content = extractTextContent(event.content);
@@ -601,6 +633,17 @@ export default function dolphinPI(pi: ExtensionAPI) {
         "⚠️ 检测到 DolphinDB 脚本报错。运行 /ddb:config 登录 DolphinMind 后可自动检索。",
         "warning",
       );
+    }
+  });
+
+  // ══════════════════════════════════════════════════════════════════════
+  // Event: resources_discover — inject persistent lessons (Continual Harness)
+  // ══════════════════════════════════════════════════════════════════════
+
+  pi.on("resources_discover", async (event) => {
+    const lessonsPath = path.join(event.cwd, ".dolphinpi", "lessons.md");
+    if (existsSync(lessonsPath)) {
+      return { promptPaths: [lessonsPath] };
     }
   });
 

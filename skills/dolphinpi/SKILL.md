@@ -33,6 +33,18 @@ DolphinDB 会话是**有状态**的，行为类似 REPL：
 - 不要要求重新输出完整数据；后续处理引用文件路径或用 DolphinDB 脚本进一步聚合。
 - 面向大表编写查询时，优先在脚本内聚合/抽样（`top`、`select ... limit`），减少返回量。
 
+## 经验库（lessons）
+
+项目目录下的 `.dolphinpi/lessons.md` 是持久化的踩坑经验，会话启动时自动注入：
+
+- **写脚本前**：回顾经验库中的已知陷阱，避免重复犯错。
+- **修复疑难错误后**：把「错误特征 → 正确做法」追加一条到 `.dolphinpi/lessons.md`，一行一条，只记有证据、可复用的经验，不记一次性调试细节。
+- 经验条目示例：`- loadTable 大表后反复重载会报 "freeable objects exceeds the limit" — 复用已加载变量，必要时 undef(\`t) 释放`。
+
+## 连续失败处理
+
+连续 2 次以上 `dolphindb_execute` 失败时，工具结果会附带强制指引：**停止盲目重试**，先 `dolphindb_search` 检索错误关键词，必要时 `dolphindb_inspect` 确认会话状态，再修改脚本。
+
 ## 破坏性操作防护
 
 以下操作会被拦截，需要用户明确确认后带 `confirmed=true` 重新执行：
