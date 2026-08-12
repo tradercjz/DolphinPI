@@ -862,6 +862,9 @@ export default function dolphinPI(pi: ExtensionAPI) {
       const text = extractTextContent(event.content);
 
       // Execution budget warnings
+      if (totalExecutes >= 35) {
+        executeBudgetExhausted = true;
+      }
       if (totalExecutes >= 30 && !budgetWarned30) {
         budgetWarned30 = true;
         const base = Array.isArray(event.content)
@@ -873,9 +876,9 @@ export default function dolphinPI(pi: ExtensionAPI) {
             {
               type: "text" as const,
               text:
-                `\n⚠️ 已执行 ${totalExecutes} 次脚本，远超正常量。很可能在反复试错。` +
-                `请立即总结已有结果：如果已有足够数据产出回测报告，调用 dolphindb_report 提交并停止；` +
-                `如果策略无法实现，也调用 dolphindb_report 说明原因。不要再继续探索。`,
+                `\n⚠️ 已执行 ${totalExecutes} 次脚本，预算即将耗尽（35 次硬上限）。` +
+                `请立即调用 dolphindb_report 提交已有结果：成功了就总结指标，没成功就说明原因。` +
+                `不要再继续执行脚本。`,
             },
           ],
         };
@@ -908,7 +911,7 @@ export default function dolphinPI(pi: ExtensionAPI) {
             ],
           };
         }
-      } else if (text && /模拟数据|合成数据|模拟行情|随机生成|rand\(/.test(text)) {
+      } else if (text && /模拟数据|合成数据|模拟行情|随机生成模拟/.test(text)) {
         consecutiveExecErrors = 0;
         const base = Array.isArray(event.content)
           ? event.content.filter((b) => b.type === "text" || b.type === "image")
@@ -958,6 +961,7 @@ export default function dolphinPI(pi: ExtensionAPI) {
   // ══════════════════════════════════════════════════════════════════════
 
   let reportSubmitted = false;
+  let executeBudgetExhausted = false;
 
   pi.on("tool_call", async (event) => {
     // Once dolphindb_report has been called, block all subsequent dolphindb tools.
@@ -965,6 +969,16 @@ export default function dolphinPI(pi: ExtensionAPI) {
       return {
         block: true,
         reason: "回测报告已提交，任务已完成。停止调用所有工具。",
+        terminate: true,
+      };
+    }
+    // Hard budget cap: after 35 executes, force the agent to wrap up.
+    if (executeBudgetExhausted && event.toolName === "dolphindb_execute") {
+      return {
+        block: true,
+        reason:
+          "执行预算已耗尽（35 次）。不要再执行脚本。立即用 dolphindb_report 提交已有结果：" +
+          "成功了就总结指标，没成功就说明原因和障碍。调用 dolphindb_report 后任务即完成。",
         terminate: true,
       };
     }
@@ -1057,10 +1071,8 @@ export default function dolphinPI(pi: ExtensionAPI) {
 
   pi.on("agent_settled", async () => {
     // In print/headless mode, the open WebSocket prevents process exit.
-    // Disconnect when the agent has fully settled and no more work is pending.
-    if (reportSubmitted) {
-      closeConnection();
-    }
+    // Always disconnect when the agent has fully settled.
+    closeConnection();
   });
 
   // ══════════════════════════════════════════════════════════════════════
