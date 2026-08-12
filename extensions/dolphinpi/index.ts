@@ -38,12 +38,15 @@ import {
   DEFAULT_DDB_CONFIG,
   type DolphinPiConfig,
 } from "./config";
-import { getConnection, executeScript, closeConnection } from "./ddb";
+import { getConnection, executeScript, closeConnection, getSessionInfo } from "./ddb";
+import { detectMutation } from "./guard";
+import { summarizeResult } from "./results";
 import {
   retrieveFromDolphinMind,
   loginToDolphinMind,
   formatResultsAsMarkdown,
   DolphinMindError,
+  type RetrievalResult,
 } from "./dolphinmind";
 
 // ─── Error pattern detection ───────────────────────────────────────────────
@@ -87,6 +90,14 @@ function describeConfig(cfg: DolphinPiConfig): string {
   return `${cfg.host}:${cfg.port}  user=${cfg.username ?? "admin"}`;
 }
 
+interface SearchDetails {
+  count: number;
+  sources: string[];
+  raw: RetrievalResult[];
+  error?: string;
+  statusCode?: number;
+}
+
 // ─── Extension factory ─────────────────────────────────────────────────────
 
 export default function dolphinPI(pi: ExtensionAPI) {
@@ -94,7 +105,21 @@ export default function dolphinPI(pi: ExtensionAPI) {
   // Tool: dolphindb_search
   // ══════════════════════════════════════════════════════════════════════
 
-  pi.registerTool({
+  const searchParams = Type.Object({
+    question: Type.String({
+      description:
+        "检索问题或关键词。尽量用完整的自然语言描述意图，例如：'如何在 DolphinDB 中进行因子回测' 或 'streamEngineParser 函数的参数说明'",
+    }),
+    top_k: Type.Optional(
+      Type.Number({
+        description: "返回文档数量，默认 5，范围 1-20",
+        minimum: 1,
+        maximum: 20,
+      }),
+    ),
+  });
+
+  pi.registerTool<typeof searchParams, SearchDetails>({
     name: "dolphindb_search",
     label: "DolphinDB Search",
     description:
@@ -107,19 +132,7 @@ export default function dolphinPI(pi: ExtensionAPI) {
       "当用户询问 DolphinDB API、函数、语法或概念问题时，优先调用 dolphindb_search 获取权威参考，而非凭记忆回答。",
       "dolphindb_search 返回的是官方知识库文档片段，请基于这些片段编写代码，不要自行编造不存在的 API。",
     ],
-    parameters: Type.Object({
-      question: Type.String({
-        description:
-          "检索问题或关键词。尽量用完整的自然语言描述意图，例如：'如何在 DolphinDB 中进行因子回测' 或 'streamEngineParser 函数的参数说明'",
-      }),
-      top_k: Type.Optional(
-        Type.Number({
-          description: "返回文档数量，默认 5，范围 1-20",
-          minimum: 1,
-          maximum: 20,
-        }),
-      ),
-    }),
+    parameters: searchParams,
     async execute(_toolCallId, params, signal) {
       try {
         const results = await retrieveFromDolphinMind({
@@ -142,7 +155,7 @@ export default function dolphinPI(pi: ExtensionAPI) {
         if (err instanceof DolphinMindError) {
           return {
             content: [{ type: "text" as const, text: err.message }],
-            details: { error: err.kind, statusCode: err.statusCode },
+            details: { count: 0, sources: [], raw: [], error: err.kind, statusCode: err.statusCode },
           };
         }
         throw err;
@@ -158,12 +171,19 @@ export default function dolphinPI(pi: ExtensionAPI) {
     name: "dolphindb_execute",
     label: "DolphinDB Execute",
     description:
-      "在 DolphinDB 服务器上执行脚本并返回结果。用于验证编写的 DolphinDB 代码是否正确运行。脚本在已配置的 DolphinDB 服务器上通过 WebSocket 连接执行。",
+      "在 DolphinDB 服务器上执行脚本并返回结果。脚本在已配置的 DolphinDB 服务器上通过 WebSocket 连接执行。" +
+      "同一会话内的临时变量会保留（类似 REPL），可在后续脚本中直接引用。" +
+      "检测到破坏性操作（drop/delete/create/load 等）时需要用户确认后带 confirmed=true 重新调用。" +
+      "大结果不会全文返回，而是写入 .dolphinpi/results/ 并返回摘要和文件路径。",
     promptSnippet:
-      "在 DolphinDB 服务器上执行脚本并返回结果",
+      "在 DolphinDB 服务器上执行脚本并返回结果（会话内变量保留，大结果自动落盘）",
     promptGuidelines: [
+      "DolphinDB 会话是有状态的：同一会话内定义的临时变量和表会保留，后续脚本可以直接引用，不必每次重算。",
       "写完 DolphinDB 脚本后，用 dolphindb_execute 在服务器上验证脚本是否正确运行。",
       "dolphindb_execute 接受完整的 DolphinDB 脚本（多行），返回执行结果。",
+      "破坏性操作（dropDatabase/dropTable/delete/create/load 等）会被拦截，需要先用一句话向用户说明影响并获得确认，然后带 confirmed=true 重新调用。",
+      "查询结果过大时会自动写入 .dolphinpi/results/ 下的文件，只返回 schema、前几行预览和文件路径；不要要求重新输出完整数据。",
+      "如果返回结果中出现「会话状态已丢失」提示，说明连接重建过，之前定义的变量已不存在，需要重新定义或改从共享表/分布式表读取。",
       "运行报错时，先分析错误信息，再用 dolphindb_search 检索修复方案，修改后重新用 dolphindb_execute 验证。",
     ],
     parameters: Type.Object({
@@ -171,8 +191,100 @@ export default function dolphinPI(pi: ExtensionAPI) {
         description:
           "要在 DolphinDB 服务器上执行的完整脚本。支持多行语句。例如: 'version()' 或 't = table(1..5 as id, rand(100.0, 5) as val); select * from t'",
       }),
+      confirmed: Type.Optional(
+        Type.Boolean({
+          description:
+            "仅在用户已明确确认破坏性操作后设为 true。未确认时破坏性脚本会被拦截。",
+        }),
+      ),
     }),
-    async execute(_toolCallId, params, signal) {
+    async execute(_toolCallId, params, signal, _onUpdate, ctx) {
+      const cfg = loadConfig();
+      if (!cfg) {
+        return {
+          content: [{
+            type: "text" as const,
+            text: "DolphinDB 未配置。请先运行 /ddb:config 配置服务器连接。",
+          }],
+          details: { error: "not_configured" },
+        };
+      }
+
+      const mutation = detectMutation(params.script);
+      if (mutation.isDestructive && !params.confirmed) {
+        const lines = mutation.hits.map((h) => `- ${h.label}: ${h.detail}`);
+        return {
+          content: [{
+            type: "text" as const,
+            text:
+              `检测到破坏性/服务器变更操作，已拦截：\n${lines.join("\n")}\n\n` +
+              `请先向用户说明该操作的影响并获得明确确认，然后带 confirmed=true 重新调用 dolphindb_execute。`,
+          }],
+          details: { ok: false, error: "mutation_blocked", hits: mutation.hits },
+        };
+      }
+
+      try {
+        const outcome = await executeScript(cfg, params.script);
+        const summary = summarizeResult(outcome.result, ctx.cwd);
+
+        const banner = outcome.stateLost
+          ? "⚠️ 会话状态已丢失：DolphinDB 连接重建过，之前会话内的临时变量已不存在。\n\n"
+          : "";
+
+        return {
+          content: [{ type: "text" as const, text: banner + summary.text }],
+          details: {
+            ok: true,
+            raw: outcome.result,
+            sessionId: outcome.sessionId,
+            stateLost: outcome.stateLost,
+            offloaded: summary.offloaded,
+          },
+        };
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err);
+        return {
+          content: [{
+            type: "text" as const,
+            text: `DolphinDB 执行错误: ${msg}`,
+          }],
+          details: { ok: false, error: msg },
+        };
+      }
+    },
+  });
+
+  // ══════════════════════════════════════════════════════════════════════
+  // Tool: dolphindb_inspect — session state visibility
+  // ══════════════════════════════════════════════════════════════════════
+
+  pi.registerTool({
+    name: "dolphindb_inspect",
+    label: "DolphinDB Inspect",
+    description:
+      "查看当前 DolphinDB 会话状态：会话内变量/表清单（objs()）、连接与 session id，以及指定表的结构（schema）。" +
+      "在引用之前会话里定义的变量之前、或不确定当前会话有哪些可用对象时使用。",
+    promptSnippet:
+      "查看当前 DolphinDB 会话内的变量/表清单和指定表的结构",
+    promptGuidelines: [
+      "不确定当前会话里有哪些变量/表时，先用 dolphindb_inspect 查看，避免引用不存在的对象。",
+      "跨任务复用中间结果时，优先引用会话内已有变量；需要跨会话共享时用 share 提升为共享表。",
+    ],
+    parameters: Type.Object({
+      shared: Type.Optional(
+        Type.Boolean({
+          description: "是否同时列出其他会话 share 出来的共享表（objs(true)），默认 false。",
+        }),
+      ),
+      table: Type.Optional(
+        Type.String({
+          description:
+            "可选：查看该表的结构（schema）。支持会话内变量名（如 t）或分布式表路径（如 dfs://db/table）。",
+        }),
+      ),
+    }),
+    async execute(_toolCallId, params, _signal, _onUpdate, ctx) {
       const cfg = loadConfig();
       if (!cfg) {
         return {
@@ -185,33 +297,43 @@ export default function dolphinPI(pi: ExtensionAPI) {
       }
 
       try {
-        const result = await executeScript(cfg, params.script);
+        const info = getSessionInfo();
+        const objsScript = params.shared ? "objs(true)" : "objs()";
+        const objsOutcome = await executeScript(cfg, objsScript);
+        const objsSummary = summarizeResult(objsOutcome.result, ctx.cwd);
 
-        // Format result
-        let output: string;
-        if (typeof result === "string") {
-          output = result;
-        } else if (result === undefined || result === null) {
-          output = "(执行成功，无返回值)";
-        } else {
-          try {
-            output = JSON.stringify(result, null, 2);
-          } catch {
-            output = String(result);
+        const parts: string[] = [
+          `连接: ${cfg.host}:${cfg.port} | session id: ${objsOutcome.sessionId ?? "(unknown)"} | 本连接已执行 ${info.executeCount + 1} 次脚本`,
+          ``,
+          `会话内变量 (${params.shared ? "含共享表" : "仅本会话"}):`,
+          objsSummary.text,
+        ];
+
+        if (params.table) {
+          const name = params.table.trim();
+          let schemaScript: string | null = null;
+          if (/^[A-Za-z_][A-Za-z0-9_]*$/.test(name)) {
+            schemaScript = `schema(${name})`;
+          } else if (/^dfs:\/\/[A-Za-z0-9_./-]+$/.test(name)) {
+            schemaScript = `schema(loadTable("${name}"))`;
+          }
+          if (!schemaScript) {
+            parts.push(``, `⚠️ 无法识别的表名: ${name}（支持变量名或 dfs://db/table 路径）`);
+          } else {
+            const schemaOutcome = await executeScript(cfg, schemaScript);
+            const schemaSummary = summarizeResult(schemaOutcome.result, ctx.cwd);
+            parts.push(``, `表结构 ${name}:`, schemaSummary.text);
           }
         }
 
         return {
-          content: [{ type: "text" as const, text: output }],
-          details: { ok: true, raw: result },
+          content: [{ type: "text" as const, text: parts.join("\n") }],
+          details: { sessionId: objsOutcome.sessionId },
         };
       } catch (err) {
         const msg = err instanceof Error ? err.message : String(err);
         return {
-          content: [{
-            type: "text" as const,
-            text: `DolphinDB 执行错误: ${msg}`,
-          }],
+          content: [{ type: "text" as const, text: `DolphinDB 检查错误: ${msg}` }],
           details: { ok: false, error: msg },
         };
       }
@@ -337,7 +459,7 @@ export default function dolphinPI(pi: ExtensionAPI) {
 
       ctx.ui.notify(
         `✅ DolphinDB 配置已保存到 ${savedPath}\n${describeConfig(cfg)}`,
-        "success",
+        "info",
       );
 
       // ── Step 5: DolphinMind login ──────────────────────────────────
@@ -417,6 +539,39 @@ export default function dolphinPI(pi: ExtensionAPI) {
 
       const status = allOk ? "✅ 全部检查通过" : "⚠️ 存在需要修复的问题";
       await ctx.ui.select(status, lines);
+    },
+  });
+
+  // ══════════════════════════════════════════════════════════════════════
+  // Command: /ddb:state — inspect current DolphinDB session state
+  // ══════════════════════════════════════════════════════════════════════
+
+  pi.registerCommand("ddb:state", {
+    description: "查看当前 DolphinDB 连接与会话内变量状态",
+    handler: async (_args, ctx) => {
+      const cfg = loadConfig();
+      if (!cfg) {
+        ctx.ui.notify("DolphinDB 未配置。请先运行 /ddb:config。", "error");
+        return;
+      }
+
+      const lines: string[] = [];
+      try {
+        const ddb = await getConnection(cfg);
+        const info = getSessionInfo();
+        lines.push(`✅ 连接: ${cfg.host}:${cfg.port} (session id: ${ddb.sid ?? "?"})`);
+        lines.push(`   本连接已执行 ${info.executeCount} 次脚本${info.recreated ? "，连接曾重建（旧变量已丢失）" : ""}`);
+
+        const objs = await ddb.execute("objs()");
+        const summary = summarizeResult(objs, ctx.cwd);
+        lines.push("");
+        lines.push(...summary.text.split("\n"));
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err);
+        lines.push(`❌ 无法获取会话状态: ${msg.split("\n")[0]}`);
+      }
+
+      await ctx.ui.select("DolphinDB 会话状态", lines);
     },
   });
 
@@ -550,7 +705,7 @@ async function dolphindMindLoginFlow(
 
     ctx.ui.notify(
       `✅ DolphinMind 登录成功！\nToken 已保存到 ${scopeLabel}`,
-      "success",
+      "info",
     );
   } catch (err) {
     if (err instanceof DolphinMindError) {

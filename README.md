@@ -86,6 +86,7 @@ git clone ... && cd DolphinPI && npm install -g .
 |------|------|
 | `/ddb:config` | 交互式配置 DolphinDB 连接 + DolphinMind 登录 |
 | `/ddb:doctor` | 诊断：配置、DDB 连接、DolphinMind API 状态 |
+| `/ddb:state` | 查看当前连接和会话内变量清单 |
 
 ### `/ddb:config` 交互流程
 
@@ -101,7 +102,8 @@ git clone ... && cd DolphinPI && npm install -g .
 | 工具 | 触发场景 | 功能 |
 |------|---------|------|
 | `dolphindb_search` | 写代码前 / 报错后 / 询问 API | 从 DolphinDB 官方知识库检索文档，返回 Markdown |
-| `dolphindb_execute` | 写完脚本需要验证 | WebSocket 在服务器上执行脚本，返回结果 |
+| `dolphindb_execute` | 写完脚本需要验证 | WebSocket 在服务器上执行脚本；会话内变量保留；破坏性操作需确认；大结果自动落盘 |
+| `dolphindb_inspect` | 复用已有变量 / 查看表结构 | 列出会话内变量/表（objs()），查看指定表 schema |
 
 ## 架构
 
@@ -181,7 +183,9 @@ DolphinPI/
 ├── extensions/dolphinpi/
 │   ├── index.ts                     # 主扩展 — 注册工具/命令/事件处理
 │   ├── config.ts                    # 配置管理 — 加载/保存/解析 + TLS 处理
-│   ├── ddb.ts                       # DolphinDB 连接池 — WebSocket 单例
+│   ├── ddb.ts                       # DolphinDB 连接池 — WebSocket 单例 + 会话生命周期跟踪
+│   ├── guard.ts                     # 破坏性操作检测 — drop/delete/create/load 拦截
+│   ├── results.ts                   # 大结果落盘 — 摘要进上下文，全量写文件
 │   └── dolphinmind.ts               # DolphinMind HTTP 客户端 — 登录 + 检索
 └── skills/dolphinpi/
     └── SKILL.md                     # LLM 行为引导 — 何时检索、如何执行
@@ -191,11 +195,13 @@ DolphinPI/
 
 | 文件 | 行数 | 职责 |
 |------|------|------|
-| `index.ts` | ~560 | 注册 2 工具 + 2 命令 + 3 事件处理 |
+| `index.ts` | ~700 | 注册 3 工具 + 3 命令 + 3 事件处理 |
 | `config.ts` | ~210 | DolphinDB 连接 + DolphinMind API 配置，TLS 兼容 |
-| `ddb.ts` | ~70 | DolphinDB WebSocket 连接池 |
+| `ddb.ts` | ~140 | DolphinDB WebSocket 连接池、session id / 状态丢失检测 |
+| `guard.ts` | ~110 | 破坏性/服务器变更操作启发式检测 |
+| `results.ts` | ~180 | 大结果落盘 + schema/head 摘要 |
 | `dolphinmind.ts` | ~400 | DolphinMind 登录 + SSE 流解析 + 文档片段收集 |
-| `SKILL.md` | ~90 | LLM 行为指令 |
+| `SKILL.md` | ~150 | LLM 行为指令 |
 | `dolphinpi.js` | ~90 | CLI 启动器 |
 
 ## 依赖

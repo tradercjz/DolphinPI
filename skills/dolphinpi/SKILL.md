@@ -11,9 +11,37 @@ description: DolphinDB 编程助手 — 集成 DolphinMind RAG 知识库检索�
 
 1. **配置管理** (`/ddb:config`) — 交互式配置 DolphinDB 服务器连接 + DolphinMind 登录
 2. **连接诊断** (`/ddb:doctor`) — 检查配置文件、SDK、DolphinDB 连接、DolphinMind 状态
-3. **文档检索** (`dolphindb_search`) — 从 DolphinDB 官方知识库检索文档
-4. **脚本执行** (`dolphindb_execute`) — 通过 WebSocket 在服务器上执行脚本
-5. **错误修复** — 脚本报错后自动提示检索
+3. **会话状态** (`/ddb:state`) — 查看当前连接和会话内变量清单
+4. **文档检索** (`dolphindb_search`) — 从 DolphinDB 官方知识库检索文档
+5. **脚本执行** (`dolphindb_execute`) — 通过 WebSocket 在服务器上执行脚本
+6. **状态检查** (`dolphindb_inspect`) — 查看会话内变量/表清单和表结构
+7. **错误修复** — 脚本报错后自动提示检索
+
+## 会话状态语义（重要）
+
+DolphinDB 会话是**有状态**的，行为类似 REPL：
+
+- 同一会话内定义的临时变量、临时表会一直保留，直到会话关闭。后续脚本可以直接引用，**不要每次重复定义或重算**。
+- 用 `share` 把表提升为共享表，可以跨会话访问（仅限表）。跨任务需要复用的重要中间结果应当 share。
+- DolphinPI 保持单条持久 WebSocket 连接；但如果连接断开重建或配置变更，**会话内所有临时变量会丢失**，且无法恢复。
+  - 执行结果中出现「会话状态已丢失」提示时，先用 `dolphindb_inspect` 确认当前有哪些对象，再重新定义必要变量或改从共享表/分布式表读取。
+- 不确定当前会话有哪些变量/表时，先调用 `dolphindb_inspect`。
+
+## 大结果处理
+
+- `dolphindb_execute` 返回大结果时，完整数据会写入 `.dolphinpi/results/` 下的 JSON 文件，上下文只包含列结构、前几行预览和文件路径。
+- 不要要求重新输出完整数据；后续处理引用文件路径或用 DolphinDB 脚本进一步聚合。
+- 面向大表编写查询时，优先在脚本内聚合/抽样（`top`、`select ... limit`），减少返回量。
+
+## 破坏性操作防护
+
+以下操作会被拦截，需要用户明确确认后带 `confirmed=true` 重新执行：
+
+- 删除类：`dropDatabase` / `dropTable` / `dropStreamTable` / `drop*Engine` / `dropPartition` / `delete from` / `undef` / `kill`
+- 服务器写入类：`createDatabase` / `createPartitionedTable` / `saveTable` / `saveText`
+- 大内存加载：`loadDatabase` / `loadTextEx`
+
+被拦截时，先用一句话向用户说明影响，获得确认后再执行。
 
 ## 配置说明
 
@@ -66,17 +94,14 @@ export DOLPHINPI_DOLPHINMIND_TOKEN=<jwt>
 - 报错检索时包含错误消息的关键部分
 - 首次检索不相关时，调整问题表述再试一次
 
-## 脚本执行
-
-写完脚本后调用 `dolphindb_execute` 通过 WebSocket 在服务器上执行验证。
-
 ## 工作流程
 
 1. 接收用户的 DolphinDB 编程需求
-2. **先调用 dolphindb_search 检索相关文档**
-3. 基于检索到的文档编写代码
-4. **调用 dolphindb_execute 执行验证**
-5. 如有报错，检索错误信息 → 修复 → 重新执行
+2. 用 `dolphindb_inspect` 了解当前会话状态（可选，涉及复用已有变量时必做）
+3. **先调用 dolphindb_search 检索相关文档**
+4. 基于检索到的文档编写代码，尽量复用会话内已有变量
+5. **调用 dolphindb_execute 执行验证**
+6. 如有报错，检索错误信息 → 修复 → 重新执行
 
 ## 注意事项
 
