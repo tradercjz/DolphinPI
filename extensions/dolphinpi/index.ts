@@ -861,8 +861,8 @@ export default function dolphinPI(pi: ExtensionAPI) {
       totalExecutes += 1;
       const text = extractTextContent(event.content);
 
-      // Execution budget warnings
-      if (totalExecutes >= 25) {
+      // Execution budget tracking
+      if (totalExecutes >= 40) {
         executeBudgetExhausted = true;
         // Send an imperative follow-up message forcing report submission.
         pi.sendMessage(
@@ -884,6 +884,23 @@ export default function dolphinPI(pi: ExtensionAPI) {
           { deliverAs: "nextTurn", triggerTurn: true },
         );
         return undefined;
+      }
+      if (totalExecutes === 30 && !budgetWarned30) {
+        budgetWarned30 = true;
+        const base = Array.isArray(event.content)
+          ? event.content.filter((b) => b.type === "text" || b.type === "image")
+          : [];
+        return {
+          content: [
+            ...(base as Array<{ type: "text"; text: string } | { type: "image"; data: string; mimeType: string }>),
+            {
+              type: "text" as const,
+              text:
+                `\n⚠️ 已执行 30 次，剩余预算 10 次。停止探索数据和调试语法。` +
+                `立即开始最终回测脚本：算信号、算收益、算指标，然后调 dolphindb_report 提交。`,
+            },
+          ],
+        };
       }
       if (totalExecutes >= 20 && !budgetWarned20) {
         budgetWarned20 = true;
