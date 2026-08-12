@@ -1046,12 +1046,67 @@ export default function dolphinPI(pi: ExtensionAPI) {
   });
 
   // ══════════════════════════════════════════════════════════════════════
+  // Event: agent_end — force report if metrics exist but weren't submitted
+  // ══════════════════════════════════════════════════════════════════════
+
+  let reportNudgeSent = false;
+
+  pi.on("agent_end", async (_event, ctx) => {
+    if (reportSubmitted || reportNudgeSent) return;
+
+    // Scan recent assistant messages for backtest metrics
+    const entries = ctx.sessionManager.getEntries();
+    let hasMetrics = false;
+    let recentText = "";
+    for (const entry of entries.slice(-20)) {
+      if (entry.type !== "message") continue;
+      const msg = (entry as { message?: { role?: string; content?: unknown } }).message;
+      if (!msg || msg.role !== "assistant" || !Array.isArray(msg.content)) continue;
+      for (const b of msg.content as Array<{ type?: string; text?: string }>) {
+        if (b.type === "text" && b.text) {
+          recentText += b.text + "\n";
+        }
+      }
+    }
+
+    // Check for numeric metrics that indicate a completed backtest
+    const hasReturn = /收益率|总收益|年化收益|return/i.test(recentText);
+    const hasDrawdown = /最大回撤|drawdown/i.test(recentText);
+    const hasNumber = /\d+(?:\.\d+)?%/.test(recentText);
+
+    if ((hasReturn || hasDrawdown) && hasNumber) {
+      hasMetrics = true;
+    }
+
+    if (hasMetrics) {
+      reportNudgeSent = true;
+      pi.sendMessage(
+        {
+          customType: "ddb-report-nudge",
+          content: [
+            {
+              type: "text" as const,
+              text:
+                "你已经在回复中包含了回测指标（收益率、回撤等），但还没有调用 dolphindb_report 提交正式报告。" +
+                "请立即调用 dolphindb_report，把你刚才输出的回测结果整理成 summary 参数提交。" +
+                "这是完成任务必须执行的最后一步。",
+            },
+          ],
+          display: false,
+        },
+        { triggerTurn: true, deliverAs: "nextTurn" },
+      );
+    }
+  });
+
+  // ══════════════════════════════════════════════════════════════════════
   // Event: agent_settled — disconnect DDB after agent finishes (headless exit)
   // ══════════════════════════════════════════════════════════════════════
 
   pi.on("agent_settled", async () => {
-    // In print/headless mode, the open WebSocket prevents process exit.
-    // Always disconnect when the agent has fully settled.
+    // Don't disconnect if we just nudged the agent to call report -
+    // it needs the connection for the upcoming report turn.
+    if (reportNudgeSent && !reportSubmitted) return;
     closeConnection();
   });
 
