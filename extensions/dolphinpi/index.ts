@@ -862,26 +862,28 @@ export default function dolphinPI(pi: ExtensionAPI) {
       const text = extractTextContent(event.content);
 
       // Execution budget warnings
-      if (totalExecutes >= 35) {
+      if (totalExecutes >= 25) {
         executeBudgetExhausted = true;
-      }
-      if (totalExecutes >= 30 && !budgetWarned30) {
-        budgetWarned30 = true;
-        const base = Array.isArray(event.content)
-          ? event.content.filter((b) => b.type === "text" || b.type === "image")
-          : [];
-        return {
-          content: [
-            ...(base as Array<{ type: "text"; text: string } | { type: "image"; data: string; mimeType: string }>),
-            {
-              type: "text" as const,
-              text:
-                `\n⚠️ 已执行 ${totalExecutes} 次脚本，预算即将耗尽（35 次硬上限）。` +
-                `请立即调用 dolphindb_report 提交已有结果：成功了就总结指标，没成功就说明原因。` +
-                `不要再继续执行脚本。`,
-            },
-          ],
-        };
+        // Send an imperative follow-up message forcing report submission.
+        pi.sendMessage(
+          {
+            customType: "ddb-budget-forced-report",
+            content: [
+              {
+                type: "text" as const,
+                text:
+                  "执行预算已耗尽。不要再尝试任何 dolphindb 工具调用（全部会被拦截）。" +
+                  "你现在必须立即调用 dolphindb_report 提交报告：\n" +
+                  "- 如果已经有回测结果数据，整理成报告提交\n" +
+                  "- 如果没有完成回测，在报告中说明遇到了什么障碍、尝试了什么、为什么没成功\n" +
+                  "调用 dolphindb_report 是你唯一能做的操作，也是完成任务的必要步骤。",
+              },
+            ],
+            display: false,
+          },
+          { deliverAs: "nextTurn", triggerTurn: true },
+        );
+        return undefined;
       }
       if (totalExecutes >= 20 && !budgetWarned20) {
         budgetWarned20 = true;
