@@ -24,7 +24,7 @@
  * Auth: Bearer <token> (token obtained via login with username+password)
  */
 
-import { existsSync } from "node:fs";
+import { copyFileSync, existsSync } from "node:fs";
 import path from "node:path";
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { Type } from "typebox";
@@ -90,6 +90,17 @@ function extractTextContent(content: unknown): string | undefined {
 
 function describeConfig(cfg: DolphinPiConfig): string {
   return `${cfg.host}:${cfg.port}  user=${cfg.username ?? "admin"}`;
+}
+
+/**
+ * Validate a table reference and build a safe DolphinDB expression for it.
+ * Accepts a session variable name or a dfs://db/table path; returns null otherwise.
+ */
+function tableExpr(table: string): string | null {
+  const name = table.trim();
+  if (/^[A-Za-z_][A-Za-z0-9_]*$/.test(name)) return name;
+  if (/^dfs:\/\/[A-Za-z0-9_./-]+$/.test(name)) return `loadTable("${name}")`;
+  return null;
 }
 
 interface SearchDetails {
@@ -312,19 +323,13 @@ export default function dolphinPI(pi: ExtensionAPI) {
         ];
 
         if (params.table) {
-          const name = params.table.trim();
-          let schemaScript: string | null = null;
-          if (/^[A-Za-z_][A-Za-z0-9_]*$/.test(name)) {
-            schemaScript = `schema(${name})`;
-          } else if (/^dfs:\/\/[A-Za-z0-9_./-]+$/.test(name)) {
-            schemaScript = `schema(loadTable("${name}"))`;
-          }
-          if (!schemaScript) {
-            parts.push(``, `⚠️ 无法识别的表名: ${name}（支持变量名或 dfs://db/table 路径）`);
+          const expr = tableExpr(params.table);
+          if (!expr) {
+            parts.push(``, `⚠️ 无法识别的表名: ${params.table}（支持变量名或 dfs://db/table 路径）`);
           } else {
-            const schemaOutcome = await executeScript(cfg, schemaScript);
+            const schemaOutcome = await executeScript(cfg, `schema(${expr})`);
             const schemaSummary = summarizeResult(schemaOutcome.result, ctx.cwd);
-            parts.push(``, `表结构 ${name}:`, schemaSummary.text);
+            parts.push(``, `表结构 ${params.table.trim()}:`, schemaSummary.text);
           }
         }
 
@@ -336,6 +341,89 @@ export default function dolphinPI(pi: ExtensionAPI) {
         const msg = err instanceof Error ? err.message : String(err);
         return {
           content: [{ type: "text" as const, text: `DolphinDB 检查错误: ${msg}` }],
+          details: { ok: false, error: msg },
+        };
+      }
+    },
+  });
+
+  // ══════════════════════════════════════════════════════════════════════
+  // Tool: dolphindb_check_data — verify real data coverage before backtests
+  // ══════════════════════════════════════════════════════════════════════
+
+  pi.registerTool({
+    name: "dolphindb_check_data",
+    label: "DolphinDB Check Data",
+    description:
+      "回测前验证真实数据覆盖情况：返回表的行数、日期列范围（min/max/去重天数）、可选标的列的去重数量，以及列清单。" +
+      "用于确认服务器上的数据能否支撑用户要求的回测区间和标的池，避免用模拟数据凑结果。",
+    promptSnippet:
+      "验证指定表的行数、日期范围、标的数量 — 回测前确认数据覆盖",
+    promptGuidelines: [
+      "开始回测前，用 dolphindb_check_data 验证数据：确认日期范围覆盖用户要求的回测区间、标的数量足够。",
+      "如果数据覆盖不足，如实告知用户实际覆盖范围并给出替代方案（缩短区间/更换标的池），禁止用模拟数据冒充回测结果。",
+    ],
+    parameters: Type.Object({
+      table: Type.String({
+        description: "表引用：会话内变量名（如 t）或分布式表路径（如 dfs://datayes_MktEqud/MktEqud）",
+      }),
+      dateColumn: Type.Optional(
+        Type.String({ description: "日期列名（如 tradeDate）。给出后返回该列的 min/max/去重数量。" }),
+      ),
+      symColumn: Type.Optional(
+        Type.String({ description: "标的列名（如 secID/symbol）。给出后返回去重标的数量。" }),
+      ),
+    }),
+    async execute(_toolCallId, params, _signal, _onUpdate, ctx) {
+      const cfg = loadConfig();
+      if (!cfg) {
+        return {
+          content: [{
+            type: "text" as const,
+            text: "DolphinDB 未配置。请先运行 /ddb:config 配置服务器连接。",
+          }],
+          details: { error: "not_configured" },
+        };
+      }
+
+      const expr = tableExpr(params.table);
+      if (!expr) {
+        return {
+          content: [{
+            type: "text" as const,
+            text: `⚠️ 无法识别的表名: ${params.table}（支持变量名或 dfs://db/table 路径）`,
+          }],
+          details: { error: "bad_table_ref" },
+        };
+      }
+
+      const ident = /^[A-Za-z_][A-Za-z0-9_]*$/;
+      const parts: string[] = [];
+      try {
+        const statsParts = ["count(*) as rows"];
+        if (params.dateColumn) {
+          if (!ident.test(params.dateColumn)) throw new Error(`非法日期列名: ${params.dateColumn}`);
+          const c = params.dateColumn;
+          statsParts.push(`min(${c}) as minDate`, `max(${c}) as maxDate`, `nunique(${c}) as distinctDates`);
+        }
+        if (params.symColumn) {
+          if (!ident.test(params.symColumn)) throw new Error(`非法标的列名: ${params.symColumn}`);
+          statsParts.push(`nunique(${params.symColumn}) as distinctSyms`);
+        }
+        const stats = await executeScript(cfg, `select ${statsParts.join(", ")} from ${expr}`);
+        parts.push(`数据量与覆盖范围 (${params.table.trim()}):`, summarizeResult(stats.result, ctx.cwd).text);
+
+        const cols = await executeScript(cfg, `select name, typeString from schema(${expr}).colDefs`);
+        parts.push(``, `列清单:`, summarizeResult(cols.result, ctx.cwd).text);
+
+        return {
+          content: [{ type: "text" as const, text: parts.join("\n") }],
+          details: { ok: true },
+        };
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err);
+        return {
+          content: [{ type: "text" as const, text: `数据检查失败: ${msg}` }],
           details: { ok: false, error: msg },
         };
       }
@@ -574,6 +662,93 @@ export default function dolphinPI(pi: ExtensionAPI) {
       }
 
       await ctx.ui.select("DolphinDB 会话状态", lines);
+    },
+  });
+
+  // ══════════════════════════════════════════════════════════════════════
+  // Command: /ddb:refine — distill session experience into lessons.md
+  // ══════════════════════════════════════════════════════════════════════
+
+  pi.registerCommand("ddb:refine", {
+    description: "回顾会话轨迹，把有证据的经验沉淀到 lessons.md（自动快照，可回滚）",
+    handler: async (_args, ctx) => {
+      // 1. Mine evidence from the transcript
+      const errors = new Map<string, number>();
+      let execCount = 0;
+      let simulated = false;
+
+      for (const entry of ctx.sessionManager.getEntries()) {
+        if (entry.type !== "message") continue;
+        const msg = (entry as { message?: { role?: string; content?: unknown } }).message;
+        if (!msg || !Array.isArray(msg.content)) continue;
+
+        if (msg.role === "assistant") {
+          for (const b of msg.content as Array<{ type?: string; name?: string; text?: string }>) {
+            if (b.type === "toolCall" && b.name === "dolphindb_execute") execCount += 1;
+            if (b.type === "text" && /模拟数据|合成数据|模拟行情/.test(b.text ?? "")) simulated = true;
+          }
+        } else if (msg.role === "toolResult") {
+          for (const b of msg.content as Array<{ type?: string; text?: string }>) {
+            const m = /DolphinDB 执行错误: ([^\n"]+)/.exec(b.text ?? "");
+            if (m) {
+              const key = m[1].trim().slice(0, 100);
+              errors.set(key, (errors.get(key) ?? 0) + 1);
+            }
+          }
+        }
+      }
+
+      if (execCount === 0) {
+        ctx.ui.notify("本会话没有 DolphinDB 执行记录，无经验可沉淀。", "warning");
+        return;
+      }
+
+      // 2. Snapshot existing lessons for rollback
+      const lessonsPath = path.join(ctx.cwd, ".dolphinpi", "lessons.md");
+      let snapshotPath: string | null = null;
+      if (existsSync(lessonsPath)) {
+        snapshotPath = `${lessonsPath}.bak-${new Date().toISOString().replace(/[:.]/g, "-")}`;
+        copyFileSync(lessonsPath, snapshotPath);
+      }
+
+      // 3. Delegate distillation to the agent with the mined evidence
+      const evidence = [...errors.entries()]
+        .sort((a, b) => b[1] - a[1])
+        .slice(0, 15)
+        .map(([msg, n]) => `- (${n} 次) ${msg}`)
+        .join("\n") || "（本会话未收集到执行错误）";
+      const simNote = simulated
+        ? "\n⚠️ 本会话出现过模拟/合成数据 — 必须同时沉淀教训：回测结果必须基于真实数据，数据不足时如实说明。"
+        : "";
+
+      ctx.ui.notify(
+        `已聚合证据：${execCount} 次执行、${errors.size} 类错误${snapshotPath ? "；lessons.md 已快照" : ""}`,
+        "info",
+      );
+
+      pi.sendMessage(
+        {
+          customType: "ddb-refine",
+          content: [
+            {
+              type: "text" as const,
+              text: [
+                `[/ddb:refine 提炼请求] 请回顾本次会话的轨迹，把可复用的经验沉淀到 .dolphinpi/lessons.md。`,
+                `要求：`,
+                `1. 只记录有证据、可泛化的踩坑经验，格式「错误特征/场景 → 正确做法」，一行一条；`,
+                `2. 先读取现有 .dolphinpi/lessons.md 并去重，不要重复已有条目；`,
+                `3. 只追加新条目，不要修改或删除已有条目；`,
+                `4. 与本次回测任务强相关的领域经验优先（数据表结构、插件用法、语法陷阱）。`,
+                `本会话聚合的错误证据（Top 15）：`,
+                evidence + simNote,
+                `完成后简要汇报新增了哪些条目。`,
+              ].join("\n"),
+            },
+          ],
+          display: true,
+        },
+        { triggerTurn: true, deliverAs: "nextTurn" },
+      );
     },
   });
 

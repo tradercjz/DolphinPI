@@ -12,10 +12,12 @@ description: DolphinDB 编程助手 — 集成 DolphinMind RAG 知识库检索�
 1. **配置管理** (`/ddb:config`) — 交互式配置 DolphinDB 服务器连接 + DolphinMind 登录
 2. **连接诊断** (`/ddb:doctor`) — 检查配置文件、SDK、DolphinDB 连接、DolphinMind 状态
 3. **会话状态** (`/ddb:state`) — 查看当前连接和会话内变量清单
-4. **文档检索** (`dolphindb_search`) — 从 DolphinDB 官方知识库检索文档
-5. **脚本执行** (`dolphindb_execute`) — 通过 WebSocket 在服务器上执行脚本
-6. **状态检查** (`dolphindb_inspect`) — 查看会话内变量/表清单和表结构
-7. **错误修复** — 脚本报错后自动提示检索
+4. **经验提炼** (`/ddb:refine`) — 回顾会话轨迹，把有证据的经验沉淀到 lessons.md
+5. **文档检索** (`dolphindb_search`) — 从 DolphinDB 官方知识库检索文档
+6. **脚本执行** (`dolphindb_execute`) — 通过 WebSocket 在服务器上执行脚本
+7. **状态检查** (`dolphindb_inspect`) — 查看会话内变量/表清单和表结构
+8. **数据验证** (`dolphindb_check_data`) — 回测前验证数据覆盖（行数/日期范围/标的数）
+9. **错误修复** — 脚本报错后自动提示检索
 
 ## 会话状态语义（重要）
 
@@ -32,6 +34,14 @@ DolphinDB 会话是**有状态**的，行为类似 REPL：
 - `dolphindb_execute` 返回大结果时，完整数据会写入 `.dolphinpi/results/` 下的 JSON 文件，上下文只包含列结构、前几行预览和文件路径。
 - 不要要求重新输出完整数据；后续处理引用文件路径或用 DolphinDB 脚本进一步聚合。
 - 面向大表编写查询时，优先在脚本内聚合/抽样（`top`、`select ... limit`），减少返回量。
+
+## 数据真实性（回测硬性要求）
+
+- 回测结果**必须基于服务器上的真实数据**（DFS 分布式表或已存在的共享表）。
+- 回测前先用 `dolphindb_check_data` 验证：行数、日期列范围是否覆盖用户要求的区间、标的数量是否够。
+- 数据覆盖不足时：**如实报告实际覆盖范围**，给出替代方案（缩短区间、更换标的池），让用户选择。
+- **严禁用模拟/合成数据冒充回测结果**。仅在用户明确要求"用模拟数据演示流程"时例外，且必须在结果中显著标注。
+- 报告中的每个指标数字必须来自实际执行的查询结果，不得凭空编写。
 
 ## 经验库（lessons）
 
@@ -111,9 +121,11 @@ export DOLPHINPI_DOLPHINMIND_TOKEN=<jwt>
 1. 接收用户的 DolphinDB 编程需求
 2. 用 `dolphindb_inspect` 了解当前会话状态（可选，涉及复用已有变量时必做）
 3. **先调用 dolphindb_search 检索相关文档**
-4. 基于检索到的文档编写代码，尽量复用会话内已有变量
-5. **调用 dolphindb_execute 执行验证**
-6. 如有报错，检索错误信息 → 修复 → 重新执行
+4. 回测类任务：先用 `dolphindb_check_data` 验证真实数据覆盖区间和标的池
+5. 基于检索到的文档编写代码，尽量复用会话内已有变量
+6. **调用 dolphindb_execute 执行验证**
+7. 如有报错，检索错误信息 → 修复 → 重新执行
+8. 任务结束后可运行 `/ddb:refine` 沉淀本次会话的经验
 
 ## 注意事项
 
