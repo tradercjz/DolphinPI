@@ -23,7 +23,8 @@
   ],
   "pi": {
     "extensions": [
-      "./extensions/dolphinpi"
+      "./extensions/dolphinpi",
+      "./extensions/ddb-docs"
     ],
     "skills": [
       "./skills/dolphinpi"
